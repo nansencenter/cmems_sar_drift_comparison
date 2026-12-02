@@ -1,0 +1,516 @@
+#!/usr/bin/env python3
+"""
+Evaluate model sea-ice drift against DTU SAR-based gridded drift observations.
+
+Usage:
+  python sidrift_eval.py CONFIG.toml MODEL_DATA_DIR START_DATE END_DATE [--overwrite] [--stats-only]
+
+  CONFIG.toml     see config_example.toml
+  MODEL_DATA_DIR  directory with model files (located through model_data.name_mask)
+  START_DATE      first trajectory start date to include (YYYY-MM-DD, inclusive)
+  END_DATE        last trajectory start date to include (YYYY-MM-DD, inclusive)
+
+Stage 1 (matchup): for every observation file, a virtual buoy is started at each observed
+start position and integrated through the model velocity field (RK2, bilinear in space,
+linear in time) from the observed start time to the observed end time. One netCDF file per
+observation file is written to MODEL_DATA_DIR/<output.subdir>/<obs name>_eval.nc.
+
+Stage 2 (statistics): daily mean / RMS statistics, overall and per longitude sector, are
+computed from the matchup files and written as text tables to the same directory.
+
+Requires: numpy, netCDF4, pyproj (and tomli on Python < 3.11)
+"""
+import argparse
+import datetime as dt
+import glob
+import os
+import re
+import sys
+from collections import OrderedDict
+
+import numpy as np
+from netCDF4 import Dataset, num2date, date2num
+from pyproj import CRS, Transformer
+
+try:
+    import tomllib
+except ModuleNotFoundError:          # Python < 3.11
+    import tomli as tomllib
+
+EPOCH = "seconds since 1970-01-01 00:00:00"
+DEFAULT_OBS_PROJ = "+proj=stere +R=6370997 +lat_0=90 +lat_ts=70 +lon_0=0"
+
+
+# ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
+
+def secs(t):
+    """Python datetime (UTC) -> seconds since 1970-01-01."""
+    return (t - dt.datetime(1970, 1, 1)).total_seconds()
+
+
+def parse_file_times(path):
+    """Start/end datetimes from a file name containing 'YYYYMMDDHHMMSS-YYYYMMDDHHMMSS'
+    (the 12-digit form without seconds is also accepted). Returns (None, None) if absent."""
+    name = os.path.basename(path)
+    m = re.search(r"(?<!\d)(\d{14})-(\d{14})(?!\d)", name)
+    fmt = "%Y%m%d%H%M%S"
+    if not m:
+        m = re.search(r"(?<!\d)(\d{12})-(\d{12})(?!\d)", name)
+        fmt = "%Y%m%d%H%M"
+    if not m:
+        return None, None
+    return dt.datetime.strptime(m.group(1), fmt), dt.datetime.strptime(m.group(2), fmt)
+
+
+def read_var(ds, name, *index):
+    """Read a netCDF variable as float64 with masked values -> NaN."""
+    v = ds.variables[name]
+    arr = v[index] if index else v[:]
+    return np.ma.filled(np.ma.asarray(arr).astype(float), np.nan)
+
+
+def find_obs_files(obs_dir, start, end):
+    """Observation files in obs_dir/yyyy/mm/ whose start date lies in [start, end]."""
+    # Scan every month touched by [start - 1 day, end + 1 day], so files are
+    # found whether they are filed under their start month or their end month.
+    d0 = start - dt.timedelta(days=1)
+    d1 = end + dt.timedelta(days=1)
+    y, m = d0.year, d0.month
+    found = {}
+    while (y, m) <= (d1.year, d1.month):
+        for f in glob.glob(os.path.join(obs_dir, f"{y:04d}", f"{m:02d}", "*.nc")):
+            t0, _ = parse_file_times(f)
+            if t0 is None:
+                print(f"Skipping {f}: cannot parse dates from file name")
+                continue
+            if start <= t0.date() <= end:
+                found[f] = t0
+        y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+    return sorted(found, key=lambda f: (found[f], f))
+
+
+def assign_sectors(lon, bounds):
+    """1-based sector numbers from longitude. Boundaries ascending in (-180, 180]:
+    sector 1 is (bounds[-1], bounds[0]], sector k is (bounds[k-2], bounds[k-1]]."""
+    sector = np.zeros(len(lon), dtype=int)
+    with np.errstate(invalid="ignore"):
+        sector[(lon <= bounds[0]) | (lon > bounds[-1])] = 1
+        for s in range(2, len(bounds) + 1):
+            sector[(lon > bounds[s - 2]) & (lon <= bounds[s - 1])] = s
+    return sector
+
+
+def safe_div(num, den):
+    out = np.full(np.shape(num), np.nan)
+    ok = den > 0
+    out[ok] = num[ok] / den[ok]
+    return out
+
+
+def write_table(path, columns, header=None):
+    """Space separated rows, 'NA' for NaN."""
+    with open(path, "w") as f:
+        if header:
+            f.write("# " + header + "\n")
+        for row in zip(*columns):
+            f.write(" ".join("NA" if not np.isfinite(v) else f"{v:.7g}" for v in row) + "\n")
+
+
+# ---------------------------------------------------------------------------
+# Model data: grid, daily files, time window, interpolation
+# ---------------------------------------------------------------------------
+
+class Window:
+    """Model velocity (and scalar) fields on consecutive time levels bracketing one trajectory."""
+
+    def __init__(self, grid, t, u, v, scalars):
+        self.g = grid
+        self.t = t                          # (nt,) seconds since epoch
+        self.fields = {"u": u, "v": v}      # (nt, ny, nx) float32
+        self.scalars = scalars              # name -> (2, ny, nx): levels t[0] and t[1] only
+
+    def locate(self, x, y):
+        """Fractional grid indices -> (ix, iy, ax, ay, ok); strictly inside the grid only."""
+        g = self.g
+        fx = (x - g.x0) / g.dx
+        fy = (y - g.y0) / g.dy
+        with np.errstate(invalid="ignore"):
+            ok = (fx >= 0) & (fx <= g.nx - 1) & (fy >= 0) & (fy <= g.ny - 1)
+        fx = np.where(ok, fx, 0.0)
+        fy = np.where(ok, fy, 0.0)
+        ix = np.minimum(np.floor(fx).astype(int), g.nx - 2)
+        iy = np.minimum(np.floor(fy).astype(int), g.ny - 2)
+        return ix, iy, fx - ix, fy - iy, ok
+
+    @staticmethod
+    def _bilinear(field, loc):
+        ix, iy, ax, ay, ok = loc
+        v = ((1 - ay) * ((1 - ax) * field[iy, ix] + ax * field[iy, ix + 1])
+             + ay * ((1 - ax) * field[iy + 1, ix] + ax * field[iy + 1, ix + 1]))
+        # A masked (NaN) corner makes the result NaN: strict, no coastal extrapolation
+        return np.where(ok, v, np.nan)
+
+    def sample(self, name, loc, t):
+        """Field `name` at located positions and time t (seconds since epoch)."""
+        i = int(np.searchsorted(self.t, t, side="right")) - 1
+        i = min(max(i, 0), len(self.t) - 2)
+        w = (t - self.t[i]) / (self.t[i + 1] - self.t[i])
+        w = min(max(w, 0.0), 1.0)
+        f = self.fields[name]
+        a = self._bilinear(f[i], loc)
+        if w == 0.0:
+            return a
+        return (1 - w) * a + w * self._bilinear(f[i + 1], loc)
+
+    def sample_scalar(self, name, loc, t):
+        """Scalar field at located positions and time t, with t[0] <= t <= t[1]."""
+        w = min(max((t - self.t[0]) / (self.t[1] - self.t[0]), 0.0), 1.0)
+        f = self.scalars[name]
+        a = self._bilinear(f[0], loc)
+        return a if w == 0.0 else (1 - w) * a + w * self._bilinear(f[1], loc)
+
+    def velocity(self, x, y, t):
+        loc = self.locate(x, y)
+        return self.sample("u", loc, t), self.sample("v", loc, t)
+
+
+def integrate(window, x0, y0, t0, t1, step):
+    """Midpoint (RK2) integration of buoy positions from t0 to t1 (seconds).
+    Positions that leave the grid or reach masked cells become NaN and stay NaN."""
+    n = max(1, int(np.ceil((t1 - t0) / step - 1e-9)))
+    h = (t1 - t0) / n
+    x, y = x0.copy(), y0.copy()
+    for k in range(n):
+        tk = t0 + k * h
+        u1, v1 = window.velocity(x, y, tk)
+        u2, v2 = window.velocity(x + 0.5 * h * u1, y + 0.5 * h * v1, tk + 0.5 * h)
+        x = x + h * u2
+        y = y + h * v2
+    return x, y
+
+
+class ModelData:
+    def __init__(self, root, md, start, end):
+        self.root = root
+        self.mask = md["name_mask"]
+        self.time_res = float(md["time_res"])            # hours
+        self.time_name = md.get("time_name", "time")
+        self.uname = md["drift_variable_names"]["siu"]
+        self.vname = md["drift_variable_names"]["siv"]
+        self.lonname = md["coordinate_names"]["longitude"]
+        self.latname = md["coordinate_names"]["latitude"]
+        self.scalars = [(s["model_name"], s["output_name"]) for s in md.get("scalar_variable_names", [])]
+        self.scalar_names = [o for _, o in self.scalars]
+        self.crs = CRS.from_proj4(md["proj4_string"])
+        self._times = {}          # path -> time levels (seconds since epoch), None if no file
+        self._uv = OrderedDict()  # (path, level) -> (u, v), LRU
+        self._sc = OrderedDict()  # (path, level) -> {output_name: field}, LRU
+
+        # Grid from the first model file found around the requested period
+        first = None
+        for k in range(-1, (end - start).days + 2):
+            p = self.day_path(start + dt.timedelta(days=k))
+            if os.path.exists(p):
+                first = p
+                break
+        if first is None:
+            raise SystemExit(f"No model files found in {root} (name_mask {self.mask}) "
+                             f"for {start} to {end}")
+        self._init_grid(first)
+
+    def day_path(self, d):
+        return os.path.join(self.root, dt.datetime(d.year, d.month, d.day).strftime(self.mask))
+
+    def _init_grid(self, path):
+        with Dataset(path) as ds:
+            lon = np.squeeze(read_var(ds, self.lonname))
+            lat = np.squeeze(read_var(ds, self.latname))
+        if lon.ndim == 1:
+            lon, lat = np.meshgrid(lon, lat)
+        tr = Transformer.from_crs(self.crs.geodetic_crs, self.crs, always_xy=True)
+        X, Y = tr.transform(lon, lat)
+        X, Y = np.asarray(X), np.asarray(Y)
+        self.ny, self.nx = X.shape
+        xg, yg = np.nanmean(X, axis=0), np.nanmean(Y, axis=1)
+        self.dx = (xg[-1] - xg[0]) / (self.nx - 1)
+        self.dy = (yg[-1] - yg[0]) / (self.ny - 1)
+        self.x0, self.y0 = xg[0], yg[0]
+        if not (np.allclose(X, xg[None, :], atol=0.01 * abs(self.dx), equal_nan=True)
+                and np.allclose(Y, yg[:, None], atol=0.01 * abs(self.dy), equal_nan=True)):
+            raise SystemExit("The model grid is not regular in the projection given by "
+                             "model_data.proj4_string; check the projection string.")
+        self.step = 3600.0 * min(self.time_res, 1.0)   # overridden by main() from config
+
+    def _file_times(self, path):
+        if path not in self._times:
+            t = None
+            if os.path.exists(path):
+                with Dataset(path) as ds:
+                    tv = ds.variables[self.time_name]
+                    cal = getattr(tv, "calendar", "standard")
+                    t = np.asarray(date2num(num2date(tv[:], tv.units, calendar=cal), EPOCH, calendar=cal),
+                                   dtype=float)
+            self._times[path] = t
+        return self._times[path]
+
+    @staticmethod
+    def _read_level(ds, name, k):
+        a = np.ma.filled(np.ma.asarray(ds.variables[name][k]).astype(np.float32), np.nan)
+        return a[0] if a.ndim == 3 else a          # drop a singleton level axis
+
+    def _get_uv(self, path, k):
+        key = (path, k)
+        if key in self._uv:
+            self._uv.move_to_end(key)
+            return self._uv[key]
+        with Dataset(path) as ds:
+            val = (self._read_level(ds, self.uname, k), self._read_level(ds, self.vname, k))
+        self._uv[key] = val
+        while len(self._uv) > 40:           # a few days of 3-hourly levels
+            self._uv.popitem(last=False)
+        return val
+
+    def _get_scalars(self, path, k):
+        key = (path, k)
+        if key in self._sc:
+            self._sc.move_to_end(key)
+            return self._sc[key]
+        with Dataset(path) as ds:
+            val = {o: self._read_level(ds, m, k) for m, o in self.scalars}
+        self._sc[key] = val
+        while len(self._sc) > 6:
+            self._sc.popitem(last=False)
+        return val
+
+    def window(self, t0, t1):
+        """Model time levels covering [t0, t1] (python datetimes), or None if not covered.
+        Works for any file length (daily, monthly, ...): only the needed levels are read,
+        and recently used levels are cached because neighbouring scenes overlap in time."""
+        ts0, ts1 = secs(t0), secs(t1)
+        d0, d1 = t0.date(), t1.date()
+        days = [d0 + dt.timedelta(days=k) for k in range(-1, (d1 - d0).days + 2)]
+        levels = []                                  # (time, path, level index)
+        for path in dict.fromkeys(self.day_path(d) for d in days):
+            t = self._file_times(path)
+            if t is not None:
+                levels += [(float(tt), path, k) for k, tt in enumerate(t)]
+        levels.sort(key=lambda a: a[0])
+        uniq = []                                    # drop duplicate times across files
+        for lv in levels:
+            if not uniq or lv[0] > uniq[-1][0]:
+                uniq.append(lv)
+        if len(uniq) < 2:
+            return None
+        t = np.array([lv[0] for lv in uniq])
+        if t[0] > ts0 or t[-1] < ts1:
+            return None
+        lo = int(np.searchsorted(t, ts0, side="right")) - 1
+        hi = int(np.searchsorted(t, ts1, side="left"))
+        sel = uniq[lo:hi + 1]
+        u = np.stack([self._get_uv(p, k)[0] for _, p, k in sel])
+        v = np.stack([self._get_uv(p, k)[1] for _, p, k in sel])
+        scalars = {name: np.stack([self._get_scalars(p, k)[name] for _, p, k in sel[:2]])
+                   for name in self.scalar_names}
+        return Window(self, t[lo:hi + 1], u, v, scalars)
+
+
+# ---------------------------------------------------------------------------
+# Stage 1: matchup
+# ---------------------------------------------------------------------------
+
+def write_matchup(path, time_units, t0, t1, duration, data, scalar_names):
+    n = len(data["x_start"])
+    with Dataset(path, "w") as ds:
+        ds.createDimension("pos", n)
+        for name, t in (("time_start", t0), ("time_end", t1)):
+            v = ds.createVariable(name, "f8", ())
+            v.units = time_units
+            v[...] = date2num(t, time_units)
+        ds.duration_s = float(duration)
+        ds.comment = ("Displacements are over the observed trajectory duration (duration_s), "
+                      "in metres in the model projection.")
+
+        def put(name, arr, dtype, units, long_name):
+            v = ds.createVariable(name, dtype, ("pos",), fill_value=np.nan if dtype[0] == "f" else None)
+            v.units = units
+            v.long_name = long_name
+            v[:] = arr
+
+        put("lon", data["lon"], "f4", "degrees_east", "longitude of trajectory start")
+        put("lat", data["lat"], "f4", "degrees_north", "latitude of trajectory start")
+        put("x_start", data["x_start"], "f8", "m", "start x position in model projection")
+        put("y_start", data["y_start"], "f8", "m", "start y position in model projection")
+        put("dx_obs", data["dx_obs"], "f8", "m", "observed x displacement in model projection")
+        put("dy_obs", data["dy_obs"], "f8", "m", "observed y displacement in model projection")
+        put("dx_mod", data["dx_mod"], "f8", "m", "model x displacement in model projection")
+        put("dy_mod", data["dy_mod"], "f8", "m", "model y displacement in model projection")
+        if "sector" in data:
+            put("sector", data["sector"], "i2", "1", "longitude sector number (1-based)")
+        for name in scalar_names:
+            put(name, data[name], "f4", "1", f"model {name} at trajectory start")
+
+
+def process_obs_file(path, model, lon_bounds, outdir, time_units, transformers):
+    """Returns the output path, or None if the file was skipped."""
+    t0, t1 = parse_file_times(path)
+    duration = (t1 - t0).total_seconds()
+    if (t1.date() - t0.date()).days > 1 or duration <= 0:
+        print(f"Skipping {path}: discarded, bridges a full day")
+        return None
+
+    with Dataset(path) as ds:
+        status = np.ravel(read_var(ds, "status_flag"))[0]
+        if status != 0:       # NaN (masked) also ends up here
+            print(f"Skipping {path}: status_flag != 0")
+            return None
+        lon = np.ravel(read_var(ds, "lon"))
+        lat = np.ravel(read_var(ds, "lat"))
+        xc = np.ravel(read_var(ds, "xc"))
+        yc = np.ravel(read_var(ds, "yc"))
+        dX = np.ravel(read_var(ds, "dX"))
+        dY = np.ravel(read_var(ds, "dY"))
+        gm = ds.variables.get("Polar_Stereographic_Grid")
+        obs_proj = getattr(gm, "proj4_string", DEFAULT_OBS_PROJ) if gm is not None else DEFAULT_OBS_PROJ
+
+    with np.errstate(invalid="ignore"):
+        lon = np.where(lon > 180, lon - 360, lon)
+    idx = np.where(np.isfinite(dX) & np.isfinite(dY))[0]
+    if len(idx) == 0:
+        print(f"Skipping {path}: no valid displacements")
+        return None
+
+    nx, ny = len(xc), len(yc)
+    xs = np.tile(xc, ny)[idx]      # x varies fastest
+    ys = np.repeat(yc, nx)[idx]
+    xe, ye = xs + dX[idx], ys + dY[idx]      # km, observation projection
+
+    if obs_proj not in transformers:
+        transformers[obs_proj] = Transformer.from_crs(CRS.from_proj4(obs_proj), model.crs, always_xy=True)
+    tr = transformers[obs_proj]
+    x0, y0 = (np.asarray(a) for a in tr.transform(1000.0 * xs, 1000.0 * ys))
+    x1, y1 = (np.asarray(a) for a in tr.transform(1000.0 * xe, 1000.0 * ye))
+
+    window = model.window(t0, t1)
+    if window is None:
+        print(f"Skipping {path}: model data do not cover {t0} to {t1}")
+        return None
+
+    xm, ym = integrate(window, x0, y0, secs(t0), secs(t1), model.step)
+    loc0 = window.locate(x0, y0)
+
+    data = {
+        "lon": lon[idx], "lat": lat[idx], "x_start": x0, "y_start": y0,
+        "dx_obs": x1 - x0, "dy_obs": y1 - y0, "dx_mod": xm - x0, "dy_mod": ym - y0,
+    }
+    if lon_bounds is not None:
+        data["sector"] = assign_sectors(lon[idx], lon_bounds)
+    for name in model.scalar_names:
+        data[name] = window.sample_scalar(name, loc0, secs(t0))
+
+    stem = os.path.splitext(os.path.basename(path))[0]
+    out = os.path.join(outdir, stem + "_eval.nc")
+    write_matchup(out, time_units, t0, t1, duration, data, model.scalar_names)
+    n_ok = int(np.sum(np.isfinite(xm + ym)))
+    print(f"{os.path.basename(path)}: {len(idx)} trajectories, {n_ok} with valid model drift")
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Stage 2: statistics
+# ---------------------------------------------------------------------------
+
+def compute_stats(outdir, start, end, time_units, n_sectors):
+    dates = [start + dt.timedelta(days=i) for i in range((end - start).days + 1)]
+    pos = {d: i for i, d in enumerate(dates)}
+    nD = len(dates)
+    names = ["Lobs", "Lmod", "Sq", "SqDs", "W"]
+    tot = {n: np.zeros(nD) for n in names}
+    sub = {n: np.zeros((n_sectors, nD)) for n in names}
+
+    for f in sorted(glob.glob(os.path.join(outdir, "*_eval.nc"))):
+        t0, _ = parse_file_times(f)
+        if t0 is None or t0.date() not in pos:
+            continue
+        i = pos[t0.date()]
+        with Dataset(f) as ds:
+            scale = 86400.0 / float(ds.duration_s)       # standardise to one-day drift
+            dxo, dyo = read_var(ds, "dx_obs") * scale, read_var(ds, "dy_obs") * scale
+            dxm, dym = read_var(ds, "dx_mod") * scale, read_var(ds, "dy_mod") * scale
+            sector = np.ma.filled(ds.variables["sector"][:], 0).astype(int) if n_sectors else None
+        ok = np.isfinite(dxo + dyo + dxm + dym)
+        Lo, Lm = np.hypot(dxo, dyo), np.hypot(dxm, dym)
+        vals = {"Lobs": Lo, "Lmod": Lm, "Sq": (Lm - Lo) ** 2,
+                "SqDs": (dxo - dxm) ** 2 + (dyo - dym) ** 2, "W": np.ones_like(Lo)}
+        for n in names:
+            tot[n][i] += np.sum(vals[n][ok])
+            for s in range(n_sectors):
+                sub[n][s, i] += np.sum(vals[n][ok & (sector == s + 1)])
+
+    days = np.array([date2num(dt.datetime(d.year, d.month, d.day), time_units) for d in dates])
+    header = (f"time[{time_units}] count obs_mean_drift mod_mean_drift rms_vector_diff "
+              f"rms_length_diff   (drift values in km/day)")
+
+    def table(d):
+        W = d["W"]
+        return [days, W,
+                0.001 * safe_div(d["Lobs"], W), 0.001 * safe_div(d["Lmod"], W),
+                0.001 * np.sqrt(safe_div(d["SqDs"], W)), 0.001 * np.sqrt(safe_div(d["Sq"], W))]
+
+    write_table(os.path.join(outdir, "stats_all.dat"), table(tot), header)
+    for s in range(n_sectors):
+        write_table(os.path.join(outdir, f"stats_sector{s + 1}.dat"),
+                    table({n: sub[n][s] for n in names}), header)
+    print(f"Statistics written to {outdir}")
+
+
+# ---------------------------------------------------------------------------
+
+def main():
+    ap = argparse.ArgumentParser(description="Evaluate model sea-ice drift against SAR-based observations.")
+    ap.add_argument("config", help="TOML configuration file")
+    ap.add_argument("model_data_dir", help="directory with model files")
+    ap.add_argument("start_date", type=dt.date.fromisoformat, help="first start date, YYYY-MM-DD (inclusive)")
+    ap.add_argument("end_date", type=dt.date.fromisoformat, help="last start date, YYYY-MM-DD (inclusive)")
+    ap.add_argument("--overwrite", action="store_true", help="recompute existing matchup files")
+    ap.add_argument("--stats-only", action="store_true", help="skip matchup, only recompute statistics")
+    args = ap.parse_args()
+    if args.end_date < args.start_date:
+        ap.error("end_date is before start_date")
+
+    with open(args.config, "rb") as f:
+        cfg = tomllib.load(f)
+    md = cfg["model_data"]
+    if not any(s.get("output_name") == "sic_mod" for s in md.get("scalar_variable_names", [])):
+        sys.exit("config: model_data.scalar_variable_names must include output_name = \"sic_mod\"")
+    time_units = cfg["output"]["time_units"]
+    outdir = os.path.join(args.model_data_dir, cfg["output"]["subdir"])
+    os.makedirs(outdir, exist_ok=True)
+    # Longitude sectors are optional: without a [sectors] table only overall statistics are made
+    lon_bounds = (np.array(cfg["sectors"]["lon_boundaries"], dtype=float) if "sectors" in cfg else None)
+    n_sectors = 0 if lon_bounds is None else len(lon_bounds)
+
+    if not args.stats_only:
+        obs_files = find_obs_files(cfg["sar_data"]["path"], args.start_date, args.end_date)
+        if not obs_files:
+            sys.exit(f"No observation files found in {cfg['sar_data']['path']}/yyyy/mm for "
+                     f"{args.start_date} to {args.end_date}")
+        print(f"Found {len(obs_files)} observation files")
+
+        model = ModelData(args.model_data_dir, md, args.start_date, args.end_date)
+        step_h = float(cfg.get("integration", {}).get("step_hours", min(1.0, model.time_res)))
+        model.step = 3600.0 * min(step_h, model.time_res)
+
+        transformers = {}
+        for path in obs_files:
+            stem = os.path.splitext(os.path.basename(path))[0]
+            if not args.overwrite and os.path.exists(os.path.join(outdir, stem + "_eval.nc")):
+                continue
+            process_obs_file(path, model, lon_bounds, outdir, time_units, transformers)
+
+    compute_stats(outdir, args.start_date, args.end_date, time_units, n_sectors)
+
+
+if __name__ == "__main__":
+    main()
