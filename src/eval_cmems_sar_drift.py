@@ -412,7 +412,16 @@ def process_obs_file(path, model, lon_bounds, outdir, time_units, transformers):
 
     stem = os.path.splitext(os.path.basename(path))[0]
     out = os.path.join(outdir, "matchup", stem + "_eval.nc")
-    write_matchup(out, time_units, t0, t1, duration, data, model.scalar_names)
+    # Write under a temporary name and rename when complete, so an interrupted run
+    # can never leave a partial file that later runs would skip as "already done"
+    tmp = out + ".tmp"
+    try:
+        write_matchup(tmp, time_units, t0, t1, duration, data, model.scalar_names)
+        os.replace(tmp, out)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
     n_ok = int(np.sum(np.isfinite(xm + ym)))
     print(f"{os.path.basename(path)}: {len(idx)} trajectories, {n_ok} with valid model drift")
     return out
@@ -492,7 +501,8 @@ def compute_stats(outdir, out_name, start, end, time_units, lon_bounds):
 
     days = np.array([date2num(dt.datetime(d.year, d.month, d.day), time_units) for d in dates])
     out_path = os.path.join(outdir, out_name)
-    with Dataset(out_path, "w") as ds:
+    tmp_path = out_path + ".tmp"      # renamed when complete, so a failed run keeps the old file
+    with Dataset(tmp_path, "w") as ds:
         ds.title = "Sea-ice drift errors, model vs. SAR-based observations"
         ds.start_date = start.isoformat()
         ds.end_date = end.isoformat()
@@ -527,6 +537,7 @@ def compute_stats(outdir, out_name, start, end, time_units, lon_bounds):
             sv[:] = lon_bounds
             for name, descr in ERROR_VARS.items():
                 put(name + "_sector", [[r[name] for r in rs] for rs in res_sec], ("sector", "time"), descr)
+    os.replace(tmp_path, out_path)
     print(f"Statistics written to {out_path}")
 
 
