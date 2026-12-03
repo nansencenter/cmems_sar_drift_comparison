@@ -13,10 +13,11 @@ Usage:
 Stage 1 (matchup): for every observation file, a virtual buoy is started at each observed
 start position and integrated through the model velocity field (RK2, bilinear in space,
 linear in time) from the observed start time to the observed end time. One netCDF file per
-observation file is written to MODEL_DATA_DIR/<output.subdir>/<obs name>_eval.nc.
+observation file is written to MODEL_DATA_DIR/<output.subdir>/matchup/<obs name>_eval.nc.
 
 Stage 2 (statistics): daily mean / RMS statistics, overall and per longitude sector, are
-computed from the matchup files and written as text tables to the same directory.
+computed from the matchup files and written to
+MODEL_DATA_DIR/<output.subdir>/eval_cmems_sar_drift_<start>-<end>_errors.nc in the same directory.
 
 Requires: numpy, netCDF4, pyproj (and tomli on Python < 3.11)
 """
@@ -410,7 +411,7 @@ def process_obs_file(path, model, lon_bounds, outdir, time_units, transformers):
         data[name] = window.sample_scalar(name, loc0, secs(t0))
 
     stem = os.path.splitext(os.path.basename(path))[0]
-    out = os.path.join(outdir, stem + "_eval.nc")
+    out = os.path.join(outdir, "matchup", stem + "_eval.nc")
     write_matchup(out, time_units, t0, t1, duration, data, model.scalar_names)
     n_ok = int(np.sum(np.isfinite(xm + ym)))
     print(f"{os.path.basename(path)}: {len(idx)} trajectories, {n_ok} with valid model drift")
@@ -421,48 +422,112 @@ def process_obs_file(path, model, lon_bounds, outdir, time_units, transformers):
 # Stage 2: statistics
 # ---------------------------------------------------------------------------
 
-def compute_stats(outdir, start, end, time_units, n_sectors):
+ERROR_VARS = {   # same names and definitions as compare_mod_obs() in the IABP comparison
+    "rms_drift_mod": "RMS drift from model",
+    "rms_drift_obs": "RMS drift from observation",
+    "rms_drift_uncert_obs": "RMS observation error",
+}
+for _v in ("drift", "dX", "dY"):
+    ERROR_VARS[f"bias_{_v}"] = f"difference (model - obs) in mean {_v}"
+    ERROR_VARS[f"std_diff_{_v}"] = f"Std. dev. of difference in {_v} (debiased RMSE)"
+    ERROR_VARS[f"rmse_{_v}"] = f"RMSE in {_v}"
+ERROR_VARS["trajectory_error"] = "RMS distance between drift end-points for model and obs"
+ERROR_VARS["trajectory_count"] = "number of trajectories with valid observed and modelled drift"
+
+
+def error_stats(dxo, dyo, dxm, dym):
+    """Error metrics for a set of trajectories (displacements in km/day, finite values only)."""
+    n = len(dxo)
+    if n == 0:
+        return {k: (0 if k == "trajectory_count" else np.nan) for k in ERROR_VARS}
+    rms = lambda x: np.sqrt(np.mean(x ** 2))
+    Lo, Lm = np.hypot(dxo, dyo), np.hypot(dxm, dym)
+    out = {
+        "rms_drift_mod": rms(Lm),
+        "rms_drift_obs": rms(Lo),
+        # estimate uncertainty from the spread of the observations (normalised to 1 direction)
+        "rms_drift_uncert_obs": np.hypot(np.std(dxo), np.std(dyo)) / np.sqrt(2),
+    }
+    for v, diff in (("drift", Lm - Lo), ("dX", dxm - dxo), ("dY", dym - dyo)):
+        out[f"bias_{v}"] = np.mean(diff)
+        out[f"std_diff_{v}"] = np.std(diff)
+        out[f"rmse_{v}"] = rms(diff)
+    out["trajectory_error"] = rms(np.hypot(dxm - dxo, dym - dyo))
+    out["trajectory_count"] = n
+    return out
+
+
+def compute_stats(outdir, out_name, start, end, time_units, lon_bounds):
+    n_sectors = 0 if lon_bounds is None else len(lon_bounds)
     dates = [start + dt.timedelta(days=i) for i in range((end - start).days + 1)]
     pos = {d: i for i, d in enumerate(dates)}
-    nD = len(dates)
-    names = ["Lobs", "Lmod", "Sq", "SqDs", "W"]
-    tot = {n: np.zeros(nD) for n in names}
-    sub = {n: np.zeros((n_sectors, nD)) for n in names}
+    acc = [[] for _ in dates]       # per date: list of (dxo, dyo, dxm, dym, sector) arrays
 
     for f in sorted(glob.glob(os.path.join(outdir, "*_eval.nc"))):
         t0, _ = parse_file_times(f)
         if t0 is None or t0.date() not in pos:
             continue
-        i = pos[t0.date()]
         with Dataset(f) as ds:
-            scale = 86400.0 / float(ds.duration_s)       # standardise to one-day drift
+            scale = 0.001 * 86400.0 / float(ds.duration_s)   # m over the trajectory -> km/day
             dxo, dyo = read_var(ds, "dx_obs") * scale, read_var(ds, "dy_obs") * scale
             dxm, dym = read_var(ds, "dx_mod") * scale, read_var(ds, "dy_mod") * scale
             sector = np.ma.filled(ds.variables["sector"][:], 0).astype(int) if n_sectors else None
         ok = np.isfinite(dxo + dyo + dxm + dym)
-        Lo, Lm = np.hypot(dxo, dyo), np.hypot(dxm, dym)
-        vals = {"Lobs": Lo, "Lmod": Lm, "Sq": (Lm - Lo) ** 2,
-                "SqDs": (dxo - dxm) ** 2 + (dyo - dym) ** 2, "W": np.ones_like(Lo)}
-        for n in names:
-            tot[n][i] += np.sum(vals[n][ok])
-            for s in range(n_sectors):
-                sub[n][s, i] += np.sum(vals[n][ok & (sector == s + 1)])
+        acc[pos[t0.date()]].append(
+            (dxo[ok], dyo[ok], dxm[ok], dym[ok], sector[ok] if n_sectors else None))
+
+    def day_arrays(i):
+        if not acc[i]:
+            return [np.array([])] * 5
+        return [np.concatenate([a[k] for a in acc[i]]) if acc[i][0][k] is not None else None
+                for k in range(5)]
+
+    arrays = [day_arrays(i) for i in range(len(dates))]
+    res_all = [error_stats(*a[:4]) for a in arrays]
+    res_sec = []
+    for s in range(n_sectors):
+        res_sec.append([error_stats(*[x[m] for x in a[:4]]) if len(a[0]) else error_stats(*a[:4])
+                        for a in arrays
+                        for m in [(a[4] == s + 1) if len(a[0]) else None]])
 
     days = np.array([date2num(dt.datetime(d.year, d.month, d.day), time_units) for d in dates])
-    header = (f"time[{time_units}] count obs_mean_drift mod_mean_drift rms_vector_diff "
-              f"rms_length_diff   (drift values in km/day)")
+    out_path = os.path.join(outdir, out_name)
+    with Dataset(out_path, "w") as ds:
+        ds.title = "Sea-ice drift errors, model vs. SAR-based observations"
+        ds.start_date = start.isoformat()
+        ds.end_date = end.isoformat()
+        ds.comment = ("Trajectories are attributed to the date of their start. Displacements are "
+                      "standardised to 24 h; only trajectories with valid observed and modelled drift "
+                      "are used. Variables with suffix _sector have dimensions (sector, time).")
+        ds.createDimension("time", len(dates))
+        tv = ds.createVariable("time", "f8", ("time",))
+        tv.units = time_units
+        tv.standard_name = "time"
+        tv[:] = days
 
-    def table(d):
-        W = d["W"]
-        return [days, W,
-                0.001 * safe_div(d["Lobs"], W), 0.001 * safe_div(d["Lmod"], W),
-                0.001 * np.sqrt(safe_div(d["SqDs"], W)), 0.001 * np.sqrt(safe_div(d["Sq"], W))]
+        def put(name, data, dims, descr):
+            if name.startswith("trajectory_count"):
+                v = ds.createVariable(name, "i4", dims)
+                v[...] = np.asarray(data).astype(int)
+                v.units = "1"
+            else:
+                v = ds.createVariable(name, "f8", dims, fill_value=np.nan)
+                v[...] = data
+                v.units = "km/day"
+            v.description = descr
 
-    write_table(os.path.join(outdir, "stats_all.dat"), table(tot), header)
-    for s in range(n_sectors):
-        write_table(os.path.join(outdir, f"stats_sector{s + 1}.dat"),
-                    table({n: sub[n][s] for n in names}), header)
-    print(f"Statistics written to {outdir}")
+        for name, descr in ERROR_VARS.items():
+            put(name, [r[name] for r in res_all], ("time",), descr)
+
+        if n_sectors:
+            ds.createDimension("sector", n_sectors)
+            sv = ds.createVariable("lon_boundaries", "f8", ("sector",))
+            sv.units = "degrees_east"
+            sv.long_name = "upper longitude boundary of each sector; sector 1 is (last, first]"
+            sv[:] = lon_bounds
+            for name, descr in ERROR_VARS.items():
+                put(name + "_sector", [[r[name] for r in rs] for rs in res_sec], ("sector", "time"), descr)
+    print(f"Statistics written to {out_path}")
 
 
 # ---------------------------------------------------------------------------
@@ -486,10 +551,9 @@ def main():
         sys.exit("config: model_data.scalar_variable_names must include output_name = \"sic_mod\"")
     time_units = cfg["output"]["time_units"]
     outdir = os.path.join(args.model_data_dir, cfg["output"]["subdir"])
-    os.makedirs(outdir, exist_ok=True)
+    os.makedirs(os.path.join(outdir, "matchup"), exist_ok=True)
     # Longitude sectors are optional: without a [sectors] table only overall statistics are made
     lon_bounds = (np.array(cfg["sectors"]["lon_boundaries"], dtype=float) if "sectors" in cfg else None)
-    n_sectors = 0 if lon_bounds is None else len(lon_bounds)
 
     if not args.stats_only:
         obs_files = find_obs_files(cfg["sar_data"]["path"], args.start_date, args.end_date)
@@ -509,7 +573,9 @@ def main():
                 continue
             process_obs_file(path, model, lon_bounds, outdir, time_units, transformers)
 
-    compute_stats(outdir, args.start_date, args.end_date, time_units, n_sectors)
+    date_str = f"{args.start_date:%Y%m%d}-{args.end_date:%Y%m%d}"
+    out_name = f"eval_cmems_sar_drift_{date_str}_errors.nc"
+    compute_stats(outdir, out_name, args.start_date, args.end_date, time_units, lon_bounds)
 
 
 if __name__ == "__main__":
