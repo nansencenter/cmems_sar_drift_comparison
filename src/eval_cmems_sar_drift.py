@@ -27,7 +27,9 @@ import glob
 import os
 import re
 import sys
-from collections import OrderedDict
+import time
+from collections import OrderedDict, defaultdict
+from contextlib import contextmanager
 
 import numpy as np
 from netCDF4 import Dataset, num2date, date2num
@@ -45,6 +47,33 @@ DEFAULT_OBS_PROJ = "+proj=stere +R=6370997 +lat_0=90 +lat_ts=70 +lon_0=0"
 # ---------------------------------------------------------------------------
 # Small helpers
 # ---------------------------------------------------------------------------
+
+@contextmanager
+def timed(tm, key):
+    """Add the elapsed time of the with-block to tm[key]; no-op if tm is None."""
+    if tm is None:
+        yield
+        return
+    t = time.perf_counter()
+    try:
+        yield
+    finally:
+        tm[key] += time.perf_counter() - t
+
+
+class Lap:
+    """Adds the time since the previous call to tm[key]; no-op if tm is None."""
+
+    def __init__(self, tm):
+        self.tm = tm
+        self.t = time.perf_counter()
+
+    def __call__(self, key):
+        now = time.perf_counter()
+        if self.tm is not None:
+            self.tm[key] += now - self.t
+        self.t = now
+
 
 def secs(t):
     """Python datetime (UTC) -> seconds since 1970-01-01."""
@@ -205,6 +234,7 @@ class ModelData:
         self.scalars = [(s["model_name"], s["output_name"]) for s in md.get("scalar_variable_names", [])]
         self.scalar_names = [o for _, o in self.scalars]
         self.crs = CRS.from_proj4(md["proj4_string"])
+        self.timing = None        # set to a dict to collect timings
         self._times = {}          # path -> time levels (seconds since epoch), None if no file
         self._uv = OrderedDict()  # (path, level) -> (u, v), LRU
         self._sc = OrderedDict()  # (path, level) -> {output_name: field}, LRU
@@ -248,7 +278,7 @@ class ModelData:
         if path not in self._times:
             t = None
             if os.path.exists(path):
-                with Dataset(path) as ds:
+                with timed(self.timing, "model_read"), Dataset(path) as ds:
                     tv = ds.variables[self.time_name]
                     cal = getattr(tv, "calendar", "standard")
                     t = np.asarray(date2num(num2date(tv[:], tv.units, calendar=cal), EPOCH, calendar=cal),
@@ -265,8 +295,12 @@ class ModelData:
         key = (path, k)
         if key in self._uv:
             self._uv.move_to_end(key)
+            if self.timing is not None:
+                self.timing["levels_cached"] += 1
             return self._uv[key]
-        with Dataset(path) as ds:
+        if self.timing is not None:
+            self.timing["levels_read"] += 1
+        with timed(self.timing, "model_read"), Dataset(path) as ds:
             val = (self._read_level(ds, self.uname, k), self._read_level(ds, self.vname, k))
         self._uv[key] = val
         while len(self._uv) > 40:           # a few days of 3-hourly levels
@@ -278,7 +312,7 @@ class ModelData:
         if key in self._sc:
             self._sc.move_to_end(key)
             return self._sc[key]
-        with Dataset(path) as ds:
+        with timed(self.timing, "model_read"), Dataset(path) as ds:
             val = {o: self._read_level(ds, m, k) for m, o in self.scalars}
         self._sc[key] = val
         while len(self._sc) > 6:
@@ -310,8 +344,9 @@ class ModelData:
         lo = int(np.searchsorted(t, ts0, side="right")) - 1
         hi = int(np.searchsorted(t, ts1, side="left"))
         sel = uniq[lo:hi + 1]
-        u = np.stack([self._get_uv(p, k)[0] for _, p, k in sel])
-        v = np.stack([self._get_uv(p, k)[1] for _, p, k in sel])
+        uv = [self._get_uv(p, k) for _, p, k in sel]
+        u = np.stack([a for a, _ in uv])
+        v = np.stack([b for _, b in uv])
         scalars = {name: np.stack([self._get_scalars(p, k)[name] for _, p, k in sel[:2]])
                    for name in self.scalar_names}
         return Window(self, t[lo:hi + 1], u, v, scalars)
@@ -353,8 +388,32 @@ def write_matchup(path, time_units, t0, t1, duration, data, scalar_names):
             put(name, data[name], "f4", "1", f"model {name} at trajectory start")
 
 
-def process_obs_file(path, model, lon_bounds, outdir, time_units, transformers):
-    """Returns the output path, or None if the file was skipped."""
+def process_obs_file(path, model, lon_bounds, outdir, time_units, transformers, timing=None):
+    """Returns the output path, or None if the file was skipped.
+    If `timing` (a defaultdict(float)) is given, per-scene timings are printed and added to it."""
+    tm = defaultdict(float) if timing is not None else None
+    model.timing = tm
+    t_start = time.perf_counter()
+    out = None
+    try:
+        out = _process_obs_file(path, model, lon_bounds, outdir, time_units, transformers, tm)
+        return out
+    finally:
+        model.timing = None
+        if tm is not None:
+            tm["total"] = time.perf_counter() - t_start
+            tm["scenes"] = 1.0 if out else 0.0
+            if out:
+                print("    timing: obs {:.2f}s  transform {:.2f}s  model read {:.2f}s  window other {:.2f}s  "
+                      "integrate {:.2f}s  write {:.2f}s".format(
+                          tm["obs_read"], tm["transform"], tm["model_read"],
+                          tm["window"] - tm["model_read"], tm["integrate"], tm["write"]))
+            for k, v in tm.items():
+                timing[k] += v
+
+
+def _process_obs_file(path, model, lon_bounds, outdir, time_units, transformers, tm):
+    lap = Lap(tm)
     t0, t1 = parse_file_times(path)
     duration = (t1 - t0).total_seconds()
     if (t1.date() - t0.date()).days > 1 or duration <= 0:
@@ -375,6 +434,7 @@ def process_obs_file(path, model, lon_bounds, outdir, time_units, transformers):
         gm = ds.variables.get("Polar_Stereographic_Grid")
         obs_proj = getattr(gm, "proj4_string", DEFAULT_OBS_PROJ) if gm is not None else DEFAULT_OBS_PROJ
 
+    lap("obs_read")
     with np.errstate(invalid="ignore"):
         lon = np.where(lon > 180, lon - 360, lon)
     idx = np.where(np.isfinite(dX) & np.isfinite(dY))[0]
@@ -393,11 +453,13 @@ def process_obs_file(path, model, lon_bounds, outdir, time_units, transformers):
     x0, y0 = (np.asarray(a) for a in tr.transform(1000.0 * xs, 1000.0 * ys))
     x1, y1 = (np.asarray(a) for a in tr.transform(1000.0 * xe, 1000.0 * ye))
 
+    lap("transform")
     window = model.window(t0, t1)
     if window is None:
         print(f"Skipping {path}: model data do not cover {t0} to {t1}")
         return None
 
+    lap("window")
     xm, ym = integrate(window, x0, y0, secs(t0), secs(t1), model.step)
     loc0 = window.locate(x0, y0)
 
@@ -410,6 +472,7 @@ def process_obs_file(path, model, lon_bounds, outdir, time_units, transformers):
     for name in model.scalar_names:
         data[name] = window.sample_scalar(name, loc0, secs(t0))
 
+    lap("integrate")
     stem = os.path.splitext(os.path.basename(path))[0]
     out = os.path.join(outdir, "matchup", stem + "_eval.nc")
     # Write under a temporary name and rename when complete, so an interrupted run
@@ -422,6 +485,7 @@ def process_obs_file(path, model, lon_bounds, outdir, time_units, transformers):
         if os.path.exists(tmp):
             os.remove(tmp)
         raise
+    lap("write")
     n_ok = int(np.sum(np.isfinite(xm + ym)))
     print(f"{os.path.basename(path)}: {len(idx)} trajectories, {n_ok} with valid model drift")
     return out
@@ -543,6 +607,21 @@ def compute_stats(outdir, out_name, start, end, time_units, lon_bounds):
 
 # ---------------------------------------------------------------------------
 
+def print_timing(tm, t_init, t_loop):
+    n = max(int(tm["scenes"]), 1)
+    tot = max(tm["total"], 1e-9)
+    rows = [("read observations", tm["obs_read"]), ("project observations", tm["transform"]),
+            ("read model levels (I/O)", tm["model_read"]),
+            ("assemble model window", tm["window"] - tm["model_read"]),
+            ("integrate", tm["integrate"]), ("write matchup file", tm["write"])]
+    print(f"\nTiming: {int(tm['scenes'])} scenes processed in {t_loop:.1f} s "
+          f"(model grid setup {t_init:.1f} s, not included below)")
+    for name, v in rows:
+        print(f"  {name:26s} {v:8.2f} s  {100 * v / tot:5.1f} %  {v / n:7.3f} s/scene")
+    print(f"  model levels read from disk: {int(tm['levels_read'])}, served from cache: "
+          f"{int(tm['levels_cached'])}")
+
+
 def main():
     ap = argparse.ArgumentParser(description="Evaluate model sea-ice drift against SAR-based observations.")
     ap.add_argument("config", help="TOML configuration file")
@@ -550,6 +629,7 @@ def main():
     ap.add_argument("start_date", type=dt.date.fromisoformat, help="first start date, YYYY-MM-DD (inclusive)")
     ap.add_argument("end_date", type=dt.date.fromisoformat, help="last start date, YYYY-MM-DD (inclusive)")
     ap.add_argument("--overwrite", action="store_true", help="recompute existing matchup files")
+    ap.add_argument("--timing", action="store_true", help="print timing per scene and a summary")
     ap.add_argument("--stats-only", action="store_true", help="skip matchup, only recompute statistics")
     args = ap.parse_args()
     if args.end_date < args.start_date:
@@ -573,16 +653,22 @@ def main():
                      f"{args.start_date} to {args.end_date}")
         print(f"Found {len(obs_files)} observation files")
 
+        t_init = time.perf_counter()
         model = ModelData(args.model_data_dir, md, args.start_date, args.end_date)
+        t_init = time.perf_counter() - t_init
         step_h = float(cfg.get("integration", {}).get("step_hours", min(1.0, model.time_res)))
         model.step = 3600.0 * min(step_h, model.time_res)
 
         transformers = {}
+        timing = defaultdict(float) if args.timing else None
+        t_loop = time.perf_counter()
         for path in obs_files:
             stem = os.path.splitext(os.path.basename(path))[0]
             if not args.overwrite and os.path.exists(os.path.join(outdir, stem + "_eval.nc")):
                 continue
-            process_obs_file(path, model, lon_bounds, outdir, time_units, transformers)
+            process_obs_file(path, model, lon_bounds, outdir, time_units, transformers, timing)
+        if timing is not None:
+            print_timing(timing, t_init, time.perf_counter() - t_loop)
 
     date_str = f"{args.start_date:%Y%m%d}-{args.end_date:%Y%m%d}"
     out_name = f"eval_cmems_sar_drift_{date_str}_errors.nc"
