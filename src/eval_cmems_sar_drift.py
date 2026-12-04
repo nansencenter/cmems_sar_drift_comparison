@@ -20,10 +20,10 @@ The period is split into calendar months, which are independent tasks. For each 
     observation file is written to MODEL_DATA_DIR/<output.subdir>/matchup/<obs name>_eval.nc
     (under a temporary name, renamed when complete). Existing files are skipped.
  2. Statistics: daily error statistics for the month are computed from the matchup files, one
-    day at a time, and written to <output.subdir>/monthly/<subdir>_<first>-<last>_errors.nc.
+    day at a time, and written to <output.subdir>/monthly/eval_cmems_sar_drift_<first>-<last>_errors.nc.
 
 Finally the monthly statistics are combined into one time series,
-<output.subdir>/<subdir>_<start>-<end>_errors.nc.
+<output.subdir>/eval_cmems_sar_drift_<start>-<end>_errors.nc.
 
 Requires: numpy, netCDF4, pyproj (and tomli on Python < 3.11)
 """
@@ -49,6 +49,7 @@ except ModuleNotFoundError:          # Python < 3.11
     import tomli as tomllib
 
 EPOCH = "seconds since 1970-01-01 00:00:00"
+FILE_PREFIX = "eval_cmems_sar_drift"      # prefix of the *_errors.nc files
 DEFAULT_OBS_PROJ = "+proj=stere +R=6370997 +lat_0=90 +lat_ts=70 +lon_0=0"
 
 
@@ -806,8 +807,8 @@ def main():
         print_timing(total, t_wall, n_workers)
 
     t_comb = time.perf_counter()
-    out_path = os.path.join(outdir, f"{subdir}_{args.start_date:%Y%m%d}-{args.end_date:%Y%m%d}_errors.nc")
-    combine_errors(out_path, args.start_date, args.end_date, cfg["output"]["time_units"], lon_bounds, month_results)
+    out_path = os.path.join(outdir, f"{FILE_PREFIX}_{args.start_date:%Y%m%d}-{args.end_date:%Y%m%d}_errors.nc")
+    combine_errors(out_path, args.start_date, args.end_date, cfg["output"]["time_units"], month_results)
     print(f"Statistics written to {out_path}")
     if args.timing:
         print(f"Combining the monthly statistics: {time.perf_counter() - t_comb:.1f} s")
