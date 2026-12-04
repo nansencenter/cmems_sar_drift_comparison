@@ -3,21 +3,27 @@
 Evaluate model sea-ice drift against DTU SAR-based gridded drift observations.
 
 Usage:
-  python sidrift_eval.py CONFIG.toml MODEL_DATA_DIR START_DATE END_DATE [--overwrite] [--stats-only]
+  python sidrift_eval.py CONFIG.toml MODEL_DATA_DIR START_DATE END_DATE [--workers N] [--overwrite]
+                         [--stats-only] [--timing]
 
   CONFIG.toml     see config_example.toml
   MODEL_DATA_DIR  directory with model files (located through model_data.name_mask)
   START_DATE      first trajectory start date to include (YYYY-MM-DD, inclusive)
   END_DATE        last trajectory start date to include (YYYY-MM-DD, inclusive)
+  --workers N     process N calendar months in parallel (default 1)
 
-Stage 1 (matchup): for every observation file, a virtual buoy is started at each observed
-start position and integrated through the model velocity field (RK2, bilinear in space,
-linear in time) from the observed start time to the observed end time. One netCDF file per
-observation file is written to MODEL_DATA_DIR/<output.subdir>/matchup/<obs name>_eval.nc.
+The period is split into calendar months, which are independent tasks. For each month:
 
-Stage 2 (statistics): daily mean / RMS statistics, overall and per longitude sector, are
-computed from the matchup files and written to
-MODEL_DATA_DIR/<output.subdir>/eval_cmems_sar_drift_<start>-<end>_errors.nc in the same directory.
+ 1. Matchup: for every observation file, a virtual buoy is started at each observed start
+    position and integrated through the model velocity field (RK2, bilinear in space, linear
+    in time) from the observed start time to the observed end time. One netCDF file per
+    observation file is written to MODEL_DATA_DIR/<output.subdir>/matchup/<obs name>_eval.nc
+    (under a temporary name, renamed when complete). Existing files are skipped.
+ 2. Statistics: daily error statistics for the month are computed from the matchup files, one
+    day at a time, and written to <output.subdir>/monthly/<subdir>_<first>-<last>_errors.nc.
+
+Finally the monthly statistics are combined into one time series,
+<output.subdir>/<subdir>_<start>-<end>_errors.nc.
 
 Requires: numpy, netCDF4, pyproj (and tomli on Python < 3.11)
 """
@@ -29,7 +35,9 @@ import re
 import sys
 import time
 from collections import OrderedDict, defaultdict
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import contextmanager
+import multiprocessing as mp
 
 import numpy as np
 from netCDF4 import Dataset, num2date, date2num
@@ -47,6 +55,15 @@ DEFAULT_OBS_PROJ = "+proj=stere +R=6370997 +lat_0=90 +lat_ts=70 +lon_0=0"
 # ---------------------------------------------------------------------------
 # Small helpers
 # ---------------------------------------------------------------------------
+
+_LOG_PREFIX = ""
+
+
+def log(*args):
+    """print() with a per-worker prefix; flushed so output from parallel workers stays readable."""
+    sys.stdout.write(_LOG_PREFIX + " ".join(str(a) for a in args) + "\n")   # one write: no interleaving
+    sys.stdout.flush()
+
 
 @contextmanager
 def timed(tm, key):
@@ -158,8 +175,8 @@ class Window:
     def __init__(self, grid, t, u, v, scalars):
         self.g = grid
         self.t = t                          # (nt,) seconds since epoch
-        self.fields = {"u": u, "v": v}      # (nt, ny, nx) float32
-        self.scalars = scalars              # name -> (2, ny, nx): levels t[0] and t[1] only
+        self.fields = {"u": u, "v": v}      # lists of nt (ny, nx) float32 arrays, one per level
+        self.scalars = scalars              # name -> list of 2 (ny, nx) arrays: levels t[0] and t[1] only
 
     def locate(self, x, y):
         """Fractional grid indices -> (ix, iy, ax, ay, ok); strictly inside the grid only."""
@@ -344,10 +361,11 @@ class ModelData:
         lo = int(np.searchsorted(t, ts0, side="right")) - 1
         hi = int(np.searchsorted(t, ts1, side="left"))
         sel = uniq[lo:hi + 1]
+        # Lists of the cached level arrays: no copying, neighbouring scenes share the same arrays
         uv = [self._get_uv(p, k) for _, p, k in sel]
-        u = np.stack([a for a, _ in uv])
-        v = np.stack([b for _, b in uv])
-        scalars = {name: np.stack([self._get_scalars(p, k)[name] for _, p, k in sel[:2]])
+        u = [a for a, _ in uv]
+        v = [b for _, b in uv]
+        scalars = {name: [self._get_scalars(p, k)[name] for _, p, k in sel[:2]]
                    for name in self.scalar_names}
         return Window(self, t[lo:hi + 1], u, v, scalars)
 
@@ -404,7 +422,7 @@ def process_obs_file(path, model, lon_bounds, outdir, time_units, transformers, 
             tm["total"] = time.perf_counter() - t_start
             tm["scenes"] = 1.0 if out else 0.0
             if out:
-                print("    timing: obs {:.2f}s  transform {:.2f}s  model read {:.2f}s  window other {:.2f}s  "
+                log("    timing: obs {:.2f}s  transform {:.2f}s  model read {:.2f}s  window other {:.2f}s  "
                       "integrate {:.2f}s  write {:.2f}s".format(
                           tm["obs_read"], tm["transform"], tm["model_read"],
                           tm["window"] - tm["model_read"], tm["integrate"], tm["write"]))
@@ -417,13 +435,13 @@ def _process_obs_file(path, model, lon_bounds, outdir, time_units, transformers,
     t0, t1 = parse_file_times(path)
     duration = (t1 - t0).total_seconds()
     if (t1.date() - t0.date()).days > 1 or duration <= 0:
-        print(f"Skipping {path}: discarded, bridges a full day")
+        log(f"Skipping {path}: discarded, bridges a full day")
         return None
 
     with Dataset(path) as ds:
         status = np.ravel(read_var(ds, "status_flag"))[0]
         if status != 0:       # NaN (masked) also ends up here
-            print(f"Skipping {path}: status_flag != 0")
+            log(f"Skipping {path}: status_flag != 0")
             return None
         lon = np.ravel(read_var(ds, "lon"))
         lat = np.ravel(read_var(ds, "lat"))
@@ -439,7 +457,7 @@ def _process_obs_file(path, model, lon_bounds, outdir, time_units, transformers,
         lon = np.where(lon > 180, lon - 360, lon)
     idx = np.where(np.isfinite(dX) & np.isfinite(dY))[0]
     if len(idx) == 0:
-        print(f"Skipping {path}: no valid displacements")
+        log(f"Skipping {path}: no valid displacements")
         return None
 
     nx, ny = len(xc), len(yc)
@@ -456,7 +474,7 @@ def _process_obs_file(path, model, lon_bounds, outdir, time_units, transformers,
     lap("transform")
     window = model.window(t0, t1)
     if window is None:
-        print(f"Skipping {path}: model data do not cover {t0} to {t1}")
+        log(f"Skipping {path}: model data do not cover {t0} to {t1}")
         return None
 
     lap("window")
@@ -474,7 +492,7 @@ def _process_obs_file(path, model, lon_bounds, outdir, time_units, transformers,
 
     lap("integrate")
     stem = os.path.splitext(os.path.basename(path))[0]
-    out = os.path.join(outdir, "matchup", stem + "_eval.nc")
+    out = os.path.join(outdir, stem + "_eval.nc")
     # Write under a temporary name and rename when complete, so an interrupted run
     # can never leave a partial file that later runs would skip as "already done"
     tmp = out + ".tmp"
@@ -487,7 +505,7 @@ def _process_obs_file(path, model, lon_bounds, outdir, time_units, transformers,
         raise
     lap("write")
     n_ok = int(np.sum(np.isfinite(xm + ym)))
-    print(f"{os.path.basename(path)}: {len(idx)} trajectories, {n_ok} with valid model drift")
+    log(f"{os.path.basename(path)}: {len(idx)} trajectories, {n_ok} with valid model drift")
     return out
 
 
@@ -530,94 +548,197 @@ def error_stats(dxo, dyo, dxm, dym):
     return out
 
 
-def compute_stats(outdir, out_name, start, end, time_units, lon_bounds):
-    n_sectors = 0 if lon_bounds is None else len(lon_bounds)
-    dates = [start + dt.timedelta(days=i) for i in range((end - start).days + 1)]
-    pos = {d: i for i, d in enumerate(dates)}
-    acc = [[] for _ in dates]       # per date: list of (dxo, dyo, dxm, dym, sector) arrays
+def month_chunks(start, end):
+    """Split [start, end] into (first, last) date pairs, one per calendar month."""
+    chunks, d = [], start
+    while d <= end:
+        nxt = dt.date(d.year + (d.month == 12), d.month % 12 + 1, 1)
+        chunks.append((d, min(end, nxt - dt.timedelta(days=1))))
+        d = nxt
+    return chunks
 
-    for f in sorted(glob.glob(os.path.join(outdir, "*_eval.nc"))):
-        t0, _ = parse_file_times(f)
-        if t0 is None or t0.date() not in pos:
-            continue
+
+def read_day(files, n_sectors):
+    """Valid drift components (km/day, standardised to 24 h) of all trajectories in the given
+    matchup files: [dx_obs, dy_obs, dx_mod, dy_mod, sector or None]."""
+    parts = []
+    for f in files:
         with Dataset(f) as ds:
-            scale = 0.001 * 86400.0 / float(ds.duration_s)   # m over the trajectory -> km/day
+            scale = 0.001 * 86400.0 / float(ds.duration_s)
             dxo, dyo = read_var(ds, "dx_obs") * scale, read_var(ds, "dy_obs") * scale
             dxm, dym = read_var(ds, "dx_mod") * scale, read_var(ds, "dy_mod") * scale
             sector = np.ma.filled(ds.variables["sector"][:], 0).astype(int) if n_sectors else None
         ok = np.isfinite(dxo + dyo + dxm + dym)
-        acc[pos[t0.date()]].append(
-            (dxo[ok], dyo[ok], dxm[ok], dym[ok], sector[ok] if n_sectors else None))
+        parts.append([dxo[ok], dyo[ok], dxm[ok], dym[ok], sector[ok] if n_sectors else None])
+    if not parts:
+        return [np.array([])] * 4 + [np.array([], dtype=int) if n_sectors else None]
+    return [np.concatenate([p[k] for p in parts]) if parts[0][k] is not None else None for k in range(5)]
 
-    def day_arrays(i):
-        if not acc[i]:
-            return [np.array([])] * 5
-        return [np.concatenate([a[k] for a in acc[i]]) if acc[i][0][k] is not None else None
-                for k in range(5)]
 
-    arrays = [day_arrays(i) for i in range(len(dates))]
-    res_all = [error_stats(*a[:4]) for a in arrays]
-    res_sec = []
-    for s in range(n_sectors):
-        res_sec.append([error_stats(*[x[m] for x in a[:4]]) if len(a[0]) else error_stats(*a[:4])
-                        for a in arrays
-                        for m in [(a[4] == s + 1) if len(a[0]) else None]])
-
-    days = np.array([date2num(dt.datetime(d.year, d.month, d.day), time_units) for d in dates])
-    out_path = os.path.join(outdir, out_name)
-    tmp_path = out_path + ".tmp"      # renamed when complete, so a failed run keeps the old file
-    with Dataset(tmp_path, "w") as ds:
-        ds.title = "Sea-ice drift errors, model vs. SAR-based observations"
-        ds.start_date = start.isoformat()
-        ds.end_date = end.isoformat()
-        ds.comment = ("Trajectories are attributed to the date of their start. Displacements are "
-                      "standardised to 24 h; only trajectories with valid observed and modelled drift "
-                      "are used. Variables with suffix _sector have dimensions (sector, time).")
-        ds.createDimension("time", len(dates))
-        tv = ds.createVariable("time", "f8", ("time",))
-        tv.units = time_units
-        tv.standard_name = "time"
-        tv[:] = days
-
-        def put(name, data, dims, descr):
-            if name.startswith("trajectory_count"):
-                v = ds.createVariable(name, "i4", dims)
-                v[...] = np.asarray(data).astype(int)
-                v.units = "1"
+def chunk_stats(matchup_dir, cs, ce, n_sectors):
+    """Daily error statistics for trajectories starting in [cs, ce], read from the matchup files
+    one day at a time (bounded memory). Returns (all_stats, sec_stats) as dicts of arrays with
+    time as last axis, or None if there are no matchup files in the period."""
+    dates = [cs + dt.timedelta(days=i) for i in range((ce - cs).days + 1)]
+    files_by_day = defaultdict(list)
+    for f in glob.glob(os.path.join(matchup_dir, "*_eval.nc")):
+        t0, _ = parse_file_times(f)
+        if t0 is not None and cs <= t0.date() <= ce:
+            files_by_day[t0.date()].append(f)
+    if not files_by_day:
+        return None
+    res_all, res_sec = [], [[] for _ in range(n_sectors)]
+    for d in dates:
+        a = read_day(sorted(files_by_day.get(d, [])), n_sectors)
+        res_all.append(error_stats(*a[:4]))
+        for s in range(n_sectors):
+            if len(a[0]):
+                m = a[4] == s + 1
+                res_sec[s].append(error_stats(*[x[m] for x in a[:4]]))
             else:
-                v = ds.createVariable(name, "f8", dims, fill_value=np.nan)
-                v[...] = data
-                v.units = "km/day"
-            v.description = descr
+                res_sec[s].append(error_stats(*a[:4]))
+    all_stats = {n: np.array([r[n] for r in res_all]) for n in ERROR_VARS}
+    sec_stats = ({n: np.array([[r[n] for r in rs] for rs in res_sec]) for n in ERROR_VARS}
+                 if n_sectors else None)
+    return all_stats, sec_stats
 
-        for name, descr in ERROR_VARS.items():
-            put(name, [r[name] for r in res_all], ("time",), descr)
 
-        if n_sectors:
-            ds.createDimension("sector", n_sectors)
-            sv = ds.createVariable("lon_boundaries", "f8", ("sector",))
-            sv.units = "degrees_east"
-            sv.long_name = "upper longitude boundary of each sector; sector 1 is (last, first]"
-            sv[:] = lon_bounds
+def write_errors(path, start, end, time_units, all_stats, sec_stats, lon_bounds):
+    """Write the daily error statistics (see ERROR_VARS) for start..end to a netCDF file."""
+    dates = [start + dt.timedelta(days=i) for i in range((end - start).days + 1)]
+    days = np.array([date2num(dt.datetime(d.year, d.month, d.day), time_units) for d in dates])
+    tmp = path + ".tmp"      # renamed when complete, so a failed run keeps the old file
+    try:
+        with Dataset(tmp, "w") as ds:
+            ds.title = "Sea-ice drift errors, model vs. SAR-based observations"
+            ds.start_date = start.isoformat()
+            ds.end_date = end.isoformat()
+            ds.comment = ("Trajectories are attributed to the date of their start. Displacements are "
+                          "standardised to 24 h; only trajectories with valid observed and modelled "
+                          "drift are used. Variables with suffix _sector have dimensions (sector, time).")
+            ds.createDimension("time", len(dates))
+            tv = ds.createVariable("time", "f8", ("time",))
+            tv.units = time_units
+            tv.standard_name = "time"
+            tv[:] = days
+
+            def put(name, data, dims, descr):
+                if name.startswith("trajectory_count"):
+                    v = ds.createVariable(name, "i4", dims)
+                    v[...] = np.asarray(data).astype(int)
+                    v.units = "1"
+                else:
+                    v = ds.createVariable(name, "f8", dims, fill_value=np.nan)
+                    v[...] = data
+                    v.units = "km/day"
+                v.description = descr
+
             for name, descr in ERROR_VARS.items():
-                put(name + "_sector", [[r[name] for r in rs] for rs in res_sec], ("sector", "time"), descr)
-    os.replace(tmp_path, out_path)
-    print(f"Statistics written to {out_path}")
+                put(name, all_stats[name], ("time",), descr)
+            if sec_stats is not None:
+                ds.createDimension("sector", len(lon_bounds))
+                sv = ds.createVariable("lon_boundaries", "f8", ("sector",))
+                sv.units = "degrees_east"
+                sv.long_name = "upper longitude boundary of each sector; sector 1 is (last, first]"
+                sv[:] = lon_bounds
+                for name, descr in ERROR_VARS.items():
+                    put(name + "_sector", sec_stats[name], ("sector", "time"), descr)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
+
+
+def combine_errors(path, start, end, time_units, lon_bounds, month_results):
+    """Combine the monthly statistics files into one time series covering start..end.
+    Days without data (e.g. months without observations) get count 0 and missing values."""
+    nt = (end - start).days + 1
+    n_sectors = 0 if lon_bounds is None else len(lon_bounds)
+    blank = lambda n, *shape: (np.zeros(shape + (nt,)) if n == "trajectory_count"
+                               else np.full(shape + (nt,), np.nan))
+    all_stats = {n: blank(n) for n in ERROR_VARS}
+    sec_stats = {n: blank(n, n_sectors) for n in ERROR_VARS} if n_sectors else None
+    for r in month_results:
+        if r["path"] is None:
+            continue
+        lo = (r["cs"] - start).days
+        hi = lo + (r["ce"] - r["cs"]).days + 1
+        with Dataset(r["path"]) as ds:
+            for n in ERROR_VARS:
+                all_stats[n][lo:hi] = np.ma.filled(ds[n][:].astype(float), np.nan)
+                if n_sectors:
+                    sec_stats[n][:, lo:hi] = np.ma.filled(ds[n + "_sector"][:].astype(float), np.nan)
+    write_errors(path, start, end, time_units, all_stats, sec_stats, lon_bounds)
+
+
+# ---------------------------------------------------------------------------
+# One calendar month = one task (run in a worker process, or in-process for --workers 1)
+# ---------------------------------------------------------------------------
+
+_STATE = {}      # per process: ModelData and projection transformers, reused between months
+
+
+def run_chunk(task):
+    global _LOG_PREFIX
+    cfg, model_dir, outdir, cs, ce, opts = task
+    mdir = os.path.join(outdir, "matchup")      # per-scene matchup files
+    _LOG_PREFIX = f"[{cs:%Y-%m}] " if opts["prefix"] else ""
+    subdir, time_units = cfg["output"]["subdir"], cfg["output"]["time_units"]
+    lon_bounds = (np.array(cfg["sectors"]["lon_boundaries"], dtype=float) if "sectors" in cfg else None)
+    n_sectors = 0 if lon_bounds is None else len(lon_bounds)
+    timing = defaultdict(float) if opts["timing"] else None
+    n_new = 0
+
+    if not opts["stats_only"]:
+        if "model" not in _STATE:
+            t = time.perf_counter()
+            md = cfg["model_data"]
+            model = ModelData(model_dir, md, cs, ce)
+            step_h = float(cfg.get("integration", {}).get("step_hours", min(1.0, model.time_res)))
+            model.step = 3600.0 * min(step_h, model.time_res)
+            _STATE["model"], _STATE["transformers"] = model, {}
+            if timing is not None:
+                timing["model_init"] += time.perf_counter() - t
+        model, transformers = _STATE["model"], _STATE["transformers"]
+
+        obs_files = find_obs_files(cfg["sar_data"]["path"], cs, ce)
+        todo = [p for p in obs_files
+                if opts["overwrite"] or not os.path.exists(
+                    os.path.join(mdir, os.path.splitext(os.path.basename(p))[0] + "_eval.nc"))]
+        log(f"{cs} to {ce}: {len(obs_files)} observation files, {len(todo)} to process")
+        for path in todo:
+            if process_obs_file(path, model, lon_bounds, mdir, time_units, transformers, timing):
+                n_new += 1
+
+    # Monthly statistics: recomputed when scenes were (re)computed or the file is missing
+    mpath = os.path.join(outdir, "monthly", f"{subdir}_{cs:%Y%m%d}-{ce:%Y%m%d}_errors.nc")
+    if opts["stats_only"] or opts["overwrite"] or n_new > 0 or not os.path.exists(mpath):
+        t = time.perf_counter()
+        res = chunk_stats(mdir, cs, ce, n_sectors)
+        if res is None:
+            mpath = None
+        else:
+            write_errors(mpath, cs, ce, time_units, res[0], res[1], lon_bounds)
+        if timing is not None:
+            timing["stats"] += time.perf_counter() - t
+    return {"cs": cs, "ce": ce, "path": mpath, "n_new": n_new, "timing": dict(timing) if timing else None}
 
 
 # ---------------------------------------------------------------------------
 
-def print_timing(tm, t_init, t_loop):
+def print_timing(tm, t_wall, workers):
     n = max(int(tm["scenes"]), 1)
     tot = max(tm["total"], 1e-9)
     rows = [("read observations", tm["obs_read"]), ("project observations", tm["transform"]),
             ("read model levels (I/O)", tm["model_read"]),
             ("assemble model window", tm["window"] - tm["model_read"]),
             ("integrate", tm["integrate"]), ("write matchup file", tm["write"])]
-    print(f"\nTiming: {int(tm['scenes'])} scenes processed in {t_loop:.1f} s "
-          f"(model grid setup {t_init:.1f} s, not included below)")
+    print(f"\nTiming: {int(tm['scenes'])} scenes processed, wall time {t_wall:.1f} s with {workers} worker(s)."
+          f"\nThe rows below are summed over workers (model grid setup {tm['model_init']:.1f} s not included):")
     for name, v in rows:
         print(f"  {name:26s} {v:8.2f} s  {100 * v / tot:5.1f} %  {v / n:7.3f} s/scene")
+    print(f"  monthly statistics         {tm['stats']:8.2f} s")
     print(f"  model levels read from disk: {int(tm['levels_read'])}, served from cache: "
           f"{int(tm['levels_cached'])}")
 
@@ -628,51 +749,68 @@ def main():
     ap.add_argument("model_data_dir", help="directory with model files")
     ap.add_argument("start_date", type=dt.date.fromisoformat, help="first start date, YYYY-MM-DD (inclusive)")
     ap.add_argument("end_date", type=dt.date.fromisoformat, help="last start date, YYYY-MM-DD (inclusive)")
+    ap.add_argument("--workers", type=int, default=1, help="number of calendar months processed in parallel")
     ap.add_argument("--overwrite", action="store_true", help="recompute existing matchup files")
     ap.add_argument("--timing", action="store_true", help="print timing per scene and a summary")
     ap.add_argument("--stats-only", action="store_true", help="skip matchup, only recompute statistics")
     args = ap.parse_args()
     if args.end_date < args.start_date:
         ap.error("end_date is before start_date")
+    if args.workers < 1:
+        ap.error("--workers must be at least 1")
 
     with open(args.config, "rb") as f:
         cfg = tomllib.load(f)
-    md = cfg["model_data"]
-    if not any(s.get("output_name") == "sic_mod" for s in md.get("scalar_variable_names", [])):
+    if not any(s.get("output_name") == "sic_mod"
+               for s in cfg["model_data"].get("scalar_variable_names", [])):
         sys.exit("config: model_data.scalar_variable_names must include output_name = \"sic_mod\"")
-    time_units = cfg["output"]["time_units"]
-    outdir = os.path.join(args.model_data_dir, cfg["output"]["subdir"])
-    os.makedirs(os.path.join(outdir, "matchup"), exist_ok=True)
-    # Longitude sectors are optional: without a [sectors] table only overall statistics are made
+    subdir = cfg["output"]["subdir"]
+    outdir = os.path.join(args.model_data_dir, subdir)
+    for sub in ("matchup", "monthly"):
+        os.makedirs(os.path.join(outdir, sub), exist_ok=True)
     lon_bounds = (np.array(cfg["sectors"]["lon_boundaries"], dtype=float) if "sectors" in cfg else None)
 
-    if not args.stats_only:
-        obs_files = find_obs_files(cfg["sar_data"]["path"], args.start_date, args.end_date)
-        if not obs_files:
-            sys.exit(f"No observation files found in {cfg['sar_data']['path']}/yyyy/mm for "
-                     f"{args.start_date} to {args.end_date}")
-        print(f"Found {len(obs_files)} observation files")
+    chunks = month_chunks(args.start_date, args.end_date)
+    n_workers = min(args.workers, len(chunks))
+    opts = {"overwrite": args.overwrite, "stats_only": args.stats_only, "timing": args.timing,
+            "prefix": n_workers > 1}
+    tasks = [(cfg, args.model_data_dir, outdir, cs, ce, opts) for cs, ce in chunks]
+    print(f"{len(chunks)} month(s), {n_workers} worker(s)")
 
-        t_init = time.perf_counter()
-        model = ModelData(args.model_data_dir, md, args.start_date, args.end_date)
-        t_init = time.perf_counter() - t_init
-        step_h = float(cfg.get("integration", {}).get("step_hours", min(1.0, model.time_res)))
-        model.step = 3600.0 * min(step_h, model.time_res)
+    t_wall = time.perf_counter()
+    results = {}
+    if n_workers > 1:
+        # "spawn": each worker is a fresh process with its own netCDF/HDF5 state
+        with ProcessPoolExecutor(max_workers=n_workers, mp_context=mp.get_context("spawn")) as ex:
+            futures = [ex.submit(run_chunk, t) for t in tasks]
+            try:
+                for fut in as_completed(futures):
+                    r = fut.result()
+                    results[r["cs"]] = r
+            except BaseException:
+                for fut in futures:
+                    fut.cancel()
+                raise
+    else:
+        for t in tasks:
+            r = run_chunk(t)
+            results[r["cs"]] = r
+    t_wall = time.perf_counter() - t_wall
+    month_results = [results[cs] for cs, _ in chunks]
 
-        transformers = {}
-        timing = defaultdict(float) if args.timing else None
-        t_loop = time.perf_counter()
-        for path in obs_files:
-            stem = os.path.splitext(os.path.basename(path))[0]
-            if not args.overwrite and os.path.exists(os.path.join(outdir, stem + "_eval.nc")):
-                continue
-            process_obs_file(path, model, lon_bounds, outdir, time_units, transformers, timing)
-        if timing is not None:
-            print_timing(timing, t_init, time.perf_counter() - t_loop)
+    if args.timing and not args.stats_only:
+        total = defaultdict(float)
+        for r in month_results:
+            for k, v in (r["timing"] or {}).items():
+                total[k] += v
+        print_timing(total, t_wall, n_workers)
 
-    date_str = f"{args.start_date:%Y%m%d}-{args.end_date:%Y%m%d}"
-    out_name = f"eval_cmems_sar_drift_{date_str}_errors.nc"
-    compute_stats(outdir, out_name, args.start_date, args.end_date, time_units, lon_bounds)
+    t_comb = time.perf_counter()
+    out_path = os.path.join(outdir, f"{subdir}_{args.start_date:%Y%m%d}-{args.end_date:%Y%m%d}_errors.nc")
+    combine_errors(out_path, args.start_date, args.end_date, cfg["output"]["time_units"], lon_bounds, month_results)
+    print(f"Statistics written to {out_path}")
+    if args.timing:
+        print(f"Combining the monthly statistics: {time.perf_counter() - t_comb:.1f} s")
 
 
 if __name__ == "__main__":
