@@ -713,30 +713,45 @@ def run_chunk(task):
 def print_timing(tm, t_wall, workers):
     n = max(int(tm["scenes"]), 1)
     tot = max(tm["total"], 1e-9)
-    rows = [("read observations", tm["obs_read"]), ("project observations", tm["transform"]),
-            ("read model levels (I/O)", tm["model_read"]),
-            ("assemble model window", tm["window"] - tm["model_read"]),
-            ("integrate", tm["integrate"]), ("write matchup file", tm["write"])]
+    g = lambda k: (tm[k], tm[k + "_cpu"])
+    rows = [("read observations",) + g("obs_read"), ("project observations",) + g("transform"),
+            ("read model levels (I/O)",) + g("model_read"),
+            ("assemble model window", tm["window"] - tm["model_read"], tm["window_cpu"] - tm["model_read_cpu"]),
+            ("integrate",) + g("integrate"), ("write matchup file",) + g("write")]
     print(f"\nTiming: {int(tm['scenes'])} scenes processed, wall time {t_wall:.1f} s with {workers} worker(s)."
-          f"\nThe rows below are summed over workers (model grid setup {tm['model_init']:.1f} s not included):")
-    for name, v in rows:
-        print(f"  {name:26s} {v:8.2f} s  {100 * v / tot:5.1f} %  {v / n:7.3f} s/scene")
-    print(f"  monthly statistics         {tm['stats']:8.2f} s")
+          f"\nThe rows are summed over workers (model grid setup {tm['model_init']:.1f} s not included).")
+    print("  cpu/wall near 100 %: the process was computing (or busy in the kernel);"
+          " well below: it was waiting (I/O) or not scheduled\n")
+    print(f"  {'':26s} {'wall':>9s} {'cpu':>9s} {'cpu/wall':>9s} {'share':>7s} {'per scene':>10s}")
+    for name, w, c in rows:
+        print(f"  {name:26s} {w:8.2f}s {c:8.2f}s {100 * c / max(w, 1e-9):8.0f}% "
+              f"{100 * w / tot:6.1f}% {w / n:9.3f}s")
+    print(f"  monthly statistics         {tm['stats']:8.2f}s")
     print(f"  model levels read from disk: {int(tm['levels_read'])}, served from cache: "
           f"{int(tm['levels_cached'])}")
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Evaluate model sea-ice drift against SAR-based observations.")
+    ap = argparse.ArgumentParser(
+        description="Evaluate model sea-ice drift against SAR-based observations."
+    )
     ap.add_argument("config", help="TOML configuration file")
-    ap.add_argument("model_data_dir", help="directory with model files")
-    ap.add_argument("start_date", type=dt.date.fromisoformat, help="first start date, YYYY-MM-DD (inclusive)")
-    ap.add_argument("end_date", type=dt.date.fromisoformat, help="last start date, YYYY-MM-DD (inclusive)")
-    ap.add_argument("--workers", type=int, default=1, help="number of calendar months processed in parallel")
-    ap.add_argument("--overwrite", action="store_true", help="recompute existing matchup files")
-    ap.add_argument("--timing", action="store_true", help="print timing per scene and a summary")
-    ap.add_argument("--stats-only", action="store_true", help="skip matchup, only recompute statistics")
+    ap.add_argument("start_date", type=dt.date.fromisoformat,
+                    help="first start date, YYYY-MM-DD (inclusive)")
+    ap.add_argument("end_date", type=dt.date.fromisoformat,
+                    help="last start date, YYYY-MM-DD (inclusive)")
+    ap.add_argument("model_data_dirs", nargs="+",
+                    help="one or more directories with model files")
+    ap.add_argument("--workers", type=int, default=1,
+                    help="number of calendar months processed in parallel")
+    ap.add_argument("--overwrite", action="store_true",
+                    help="recompute existing matchup files")
+    ap.add_argument("--timing", action="store_true",
+                    help="print timing per scene and a summary")
+    ap.add_argument("--stats-only", action="store_true",
+                    help="skip matchup, only recompute statistics")
     args = ap.parse_args()
+
     if args.end_date < args.start_date:
         ap.error("end_date is before start_date")
     if args.workers < 1:
@@ -744,55 +759,97 @@ def main():
 
     with open(args.config, "rb") as f:
         cfg = tomllib.load(f)
+
     if not any(s.get("output_name") == "sic_mod"
                for s in cfg["model_data"].get("scalar_variable_names", [])):
-        sys.exit("config: model_data.scalar_variable_names must include output_name = \"sic_mod\"")
-    subdir = cfg["output"]["subdir"]
-    outdir = os.path.join(args.model_data_dir, subdir)
-    for sub in ("matchup", "monthly"):
-        os.makedirs(os.path.join(outdir, sub), exist_ok=True)
+        sys.exit('config: model_data.scalar_variable_names must include output_name = "sic_mod"')
 
+    subdir = cfg["output"]["subdir"]
     chunks = month_chunks(args.start_date, args.end_date)
-    n_workers = min(args.workers, len(chunks))
-    opts = {"overwrite": args.overwrite, "stats_only": args.stats_only, "timing": args.timing,
-            "prefix": n_workers > 1}
-    tasks = [(cfg, args.model_data_dir, outdir, cs, ce, opts) for cs, ce in chunks]
-    print(f"{len(chunks)} month(s), {n_workers} worker(s)")
+    n_workers = min(args.workers, len(args.model_data_dirs) * len(chunks))
+
+    opts = {
+        "overwrite": args.overwrite,
+        "stats_only": args.stats_only,
+        "timing": args.timing,
+        "prefix": n_workers > 1,
+    }
+
+    outdirs = {}
+    tasks = []
+    task_model_dirs = []
+
+    for model_data_dir in args.model_data_dirs:
+        outdir = os.path.join(model_data_dir, cfg["output"]["subdir"])
+        outdirs[model_data_dir] = outdir
+
+        for sub in ("matchup", "monthly"):
+            os.makedirs(os.path.join(outdir, sub), exist_ok=True)
+
+        for cs, ce in chunks:
+            tasks.append((cfg, model_data_dir, outdir, cs, ce, opts))
+            task_model_dirs.append(model_data_dir)
+
+    print(
+        f"{len(args.model_data_dirs)} model directory(s), "
+        f"{len(chunks)} month(s) each, {n_workers} worker(s)"
+    )
 
     t_wall = time.perf_counter()
-    results = {}
+    results = {model_data_dir: {} for model_data_dir in args.model_data_dirs}
+
     if n_workers > 1:
-        # "spawn": each worker is a fresh process with its own netCDF/HDF5 state
-        with ProcessPoolExecutor(max_workers=n_workers, mp_context=mp.get_context("spawn")) as ex:
-            futures = [ex.submit(run_chunk, t) for t in tasks]
+        with ProcessPoolExecutor(
+            max_workers=n_workers,
+            mp_context=mp.get_context("spawn"),
+        ) as ex:
+            futures = {
+                ex.submit(run_chunk, task): model_data_dir
+                for task, model_data_dir in zip(tasks, task_model_dirs)
+            }
             try:
                 for fut in as_completed(futures):
+                    model_data_dir = futures[fut]
                     r = fut.result()
-                    results[r["cs"]] = r
+                    results[model_data_dir][r["cs"]] = r
             except BaseException:
                 for fut in futures:
                     fut.cancel()
                 raise
     else:
-        for t in tasks:
-            r = run_chunk(t)
-            results[r["cs"]] = r
-    t_wall = time.perf_counter() - t_wall
-    month_results = [results[cs] for cs, _ in chunks]
+        for task, model_data_dir in zip(tasks, task_model_dirs):
+            r = run_chunk(task)
+            results[model_data_dir][r["cs"]] = r
 
+    t_wall = time.perf_counter() - t_wall
     if args.timing and not args.stats_only:
         total = defaultdict(float)
-        for r in month_results:
-            for k, v in (r["timing"] or {}).items():
-                total[k] += v
+        for model_results in results.values():
+            for r in model_results.values():
+                for k, v in (r["timing"] or {}).items():
+                    total[k] += v
+
+        print("Overall timing:")
         print_timing(total, t_wall, n_workers)
 
-    t_comb = time.perf_counter()
-    out_path = os.path.join(outdir, f"{FILE_PREFIX}_{args.start_date:%Y%m%d}-{args.end_date:%Y%m%d}_errors.nc")
-    combine_errors(out_path, args.start_date, args.end_date, cfg["output"]["time_units"], month_results)
-    print(f"Statistics written to {out_path}")
-    if args.timing:
-        print(f"Combining the monthly statistics: {time.perf_counter() - t_comb:.1f} s")
+    for model_data_dir in args.model_data_dirs:
+        month_results = [
+            results[model_data_dir][cs]
+            for cs, _ in chunks
+        ]
+
+        out_path = os.path.join(
+            outdirs[model_data_dir],
+            f"{FILE_PREFIX}_{args.start_date:%Y%m%d}-{args.end_date:%Y%m%d}_errors.nc",
+        )
+        combine_errors(
+            out_path,
+            args.start_date,
+            args.end_date,
+            cfg["output"]["time_units"],
+            month_results,
+        )
+        print(f"Statistics written to {out_path}")
 
 
 if __name__ == "__main__":
