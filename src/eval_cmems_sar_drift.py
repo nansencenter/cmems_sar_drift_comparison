@@ -68,29 +68,33 @@ def log(*args):
 
 @contextmanager
 def timed(tm, key):
-    """Add the elapsed time of the with-block to tm[key]; no-op if tm is None."""
+    """Add the wall time of the with-block to tm[key] and the CPU time of this process to
+    tm[key + "_cpu"]; no-op if tm is None."""
     if tm is None:
         yield
         return
-    t = time.perf_counter()
+    t, c = time.perf_counter(), time.process_time()
     try:
         yield
     finally:
         tm[key] += time.perf_counter() - t
+        tm[key + "_cpu"] += time.process_time() - c
 
 
 class Lap:
-    """Adds the time since the previous call to tm[key]; no-op if tm is None."""
+    """Adds the wall time (and CPU time, as key + "_cpu") since the previous call to tm[key];
+    no-op if tm is None."""
 
     def __init__(self, tm):
         self.tm = tm
-        self.t = time.perf_counter()
+        self.t, self.c = time.perf_counter(), time.process_time()
 
     def __call__(self, key):
-        now = time.perf_counter()
+        now, cnow = time.perf_counter(), time.process_time()
         if self.tm is not None:
             self.tm[key] += now - self.t
-        self.t = now
+            self.tm[key + "_cpu"] += cnow - self.c
+        self.t, self.c = now, cnow
 
 
 def secs(t):
@@ -234,6 +238,8 @@ class ModelData:
         self.mask = md["name_mask"]
         self.time_res = float(md["time_res"])            # hours
         self.time_name = md.get("time_name", "time")
+        # Averaged fields (e.g. 3-hourly means) belong at the centre of their averaging interval
+        self.use_bounds = bool(md.get("time_from_bounds", True))
         self.uname = md["drift_variable_names"]["siu"]
         self.vname = md["drift_variable_names"]["siv"]
         self.lonname = md["coordinate_names"]["longitude"]
@@ -265,6 +271,15 @@ class ModelData:
         with Dataset(path) as ds:
             lon = np.squeeze(read_var(ds, self.lonname))
             lat = np.squeeze(read_var(ds, self.latname))
+            tv = ds.variables[self.time_name]
+            bv = ds.variables.get(getattr(tv, "bounds", ""))
+            if bv is not None and len(tv) > 0:
+                pos = (float(tv[0]) - float(bv[0, 0])) / (float(bv[0, 1]) - float(bv[0, 0]))
+                time_info = (f"time stamps sit at {pos:.2f} of the averaging interval (0 = start, 0.5 = centre, "
+                             f"1 = end); using " + ("the interval centres from the bounds variable"
+                                                    if self.use_bounds else "the time variable as it is"))
+            else:
+                time_info = "no time bounds variable; using the time variable as it is"
         if lon.ndim == 1:
             lon, lat = np.meshgrid(lon, lat)
         tr = Transformer.from_crs(self.crs.geodetic_crs, self.crs, always_xy=True)
@@ -275,21 +290,36 @@ class ModelData:
         self.dx = (xg[-1] - xg[0]) / (self.nx - 1)
         self.dy = (yg[-1] - yg[0]) / (self.ny - 1)
         self.x0, self.y0 = xg[0], yg[0]
+        log(f"model grid: {self.nx} x {self.ny}, spacing dx = {abs(self.dx):.1f} m, dy = {abs(self.dy):.1f} m "
+            f"in the model projection; {time_info}")
         if not (np.allclose(X, xg[None, :], atol=0.01 * abs(self.dx), equal_nan=True)
                 and np.allclose(Y, yg[:, None], atol=0.01 * abs(self.dy), equal_nan=True)):
             raise SystemExit("The model grid is not regular in the projection given by "
                              "model_data.proj4_string; check the projection string.")
         self.step = 3600.0 * min(self.time_res, 1.0)   # overridden by main() from config
 
+    def _time_seconds(self, ds):
+        """Model time levels in seconds since the epoch: the centres of the intervals in the
+        time bounds variable if there is one (and time_from_bounds is on), else the time variable."""
+        tv = ds.variables[self.time_name]
+        cal = getattr(tv, "calendar", "standard")
+
+        def conv(a, units):
+            return np.asarray(date2num(num2date(a, units, calendar=cal), EPOCH, calendar=cal), dtype=float)
+
+        bv = ds.variables.get(getattr(tv, "bounds", ""))
+        if self.use_bounds and bv is not None:
+            b = np.ma.filled(bv[:], np.nan)
+            units = getattr(bv, "units", tv.units)
+            return 0.5 * (conv(b[:, 0], units) + conv(b[:, 1], units))
+        return conv(tv[:], tv.units)
+
     def _file_times(self, path):
         if path not in self._times:
             t = None
             if os.path.exists(path):
                 with timed(self.timing, "model_read"), Dataset(path) as ds:
-                    tv = ds.variables[self.time_name]
-                    cal = getattr(tv, "calendar", "standard")
-                    t = np.asarray(date2num(num2date(tv[:], tv.units, calendar=cal), EPOCH, calendar=cal),
-                                   dtype=float)
+                    t = self._time_seconds(ds)
             self._times[path] = t
         return self._times[path]
 
