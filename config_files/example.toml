@@ -1,0 +1,85 @@
+# Configuration for 1_collocate_model_drift.py, 2_plot_maps_heat_maps.py and 3_save_stats.py
+# Keys that a script does not use are ignored, so this file can be shared with other scripts.
+
+[sar_data]
+# DTU SAR drift files, organised as <path>/yyyy/mm/*.nc
+path = "/path/to/SAR/data"
+
+[output]
+# time units in output netcdf files
+time_units = "days since 1900-01-01 00:00:00"
+# results go to MODEL_DATA_DIR/<subdir>/{1_collocated_drift,2_maps_heatmaps,3_time_series}
+subdir = "eval_cmems_sar_drift"
+
+[filters]
+# trajectories are used if the model sea ice concentration (sic_mod) is above the threshold
+# and the observed speed is below max_velocity (km/day)
+sic_threshold = 0.15
+max_velocity = 15.0
+
+[integration]
+# time step (hours) for integrating the model drift; capped at model_data.time_res
+step_hours = 1.0
+
+[hot_region]
+# "hot" points are those whose (model speed, observed speed) bin of the monthly 2D histogram has a density
+# at or above this percentile of the non-empty bins (not of the points: the log and the heatmap title show
+# which share of the points is hot). A higher percentile gives a smaller hot region.
+enabled = true
+percentile = 70
+
+[plot]
+heatmaps = true
+num_bins_heatmaps = 50      # number of bins for the histograms for the Cartesian heatmaps
+direction_heatmaps = true
+num_r_bins_heatmaps = 50    # number of bins in ratio coordinate for the histograms for the polar heatmaps
+num_th_bins_heatmaps = 180  # number of bins in theta coordinate for the histograms for the polar heatmaps
+bias_maps = true            # gridded bias maps (all/hot/cold) and the monthly mean maps
+scalar_histograms = true    # needs hot_region.enabled
+scene_plots = false         # one figure per scene (or use --scenes); always zoomed to the data
+coastlines = true           # needs cartopy and its Natural Earth data; set false to draw without
+bias_range = 4.0            # colour limits of the bias maps (km/day)
+arrow_stride = 0            # arrows on every n-th model cell (0 = automatic, about 20 across a panel)
+zoom_out_scene = 3.0        # scene figures show the occupied area scaled by this factor (1 = tight)
+min_count_month = 3         # cells with fewer vectors are not drawn in the monthly maps
+min_count_scene = 1
+# optional: fixed extent of the monthly maps, [x0, x1, y0, y1] in metres in the MODEL projection
+# map_extent_model = [-1500000, 1500000, -2500000, 500000]
+
+[time_series]
+group_by_month = false
+grouping_interval_days = 1   # 1 = daily values
+min_count = 50               # intervals with fewer trajectories are not drawn in the plots
+
+[model_data]
+# projection of the model grid (use the grid mapping of the model files)
+proj4_string = "+proj=stere +a=6378273 +b=6356890 +lat_0=90 +lat_ts=60 +lon_0=-45 +x_0=0 +y_0=0 +units=m +no_defs"
+# model file name pattern (strftime, relative to MODEL_DATA_DIR); daily files e.g. "Moorings_%Yd%j.nc"
+name_mask = "nextsim_outputs/Moorings_%Ym%m.nc"
+# model time resolution in hours
+time_res = 3
+# name of the time variable in the model files (optional, default "time")
+time_name = "time"
+# use the centres of the intervals in the time bounds variable as the time of each level (optional, default true)
+time_from_bounds = true
+
+[model_data.drift_variable_names]
+# x- and y-velocity in the model files (m/s, aligned with the model grid)
+siu = "siu"
+siv = "siv"
+
+[model_data.coordinate_names]
+longitude = "longitude"
+latitude = "latitude"
+
+# scalar variables, taken at the mid-point of the trajectory and averaged over the model levels in the
+# trajectory period. Sea ice concentration must have output_name = "sic_mod"
+[[model_data.scalar_variable_names]]
+model_name = "sic"
+output_name = "sic_mod"
+label = "Sea ice concentration"
+
+[[model_data.scalar_variable_names]]
+model_name = "sit"
+output_name = "sit_mod"
+label = "Sea ice thickness"
