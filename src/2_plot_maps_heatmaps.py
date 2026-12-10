@@ -329,13 +329,14 @@ def cartopy_crs(proj4):
     return crs
 
 
-def make_axes(fig, spec, grid, cfg, extent):
+def make_axes(fig, spec, grid, cfg, extent, gridlines=False):
     """Axes in the model projection (a cartopy map if available) with extent [x0, x1, y0, y1] in metres."""
     crs = cartopy_crs(grid.proj4)
     if crs is not None:
         ax = fig.add_subplot(spec, projection=crs)
         ax.set_extent(extent, crs=crs)
-        draw_lonlat_grid(ax, grid, extent, cfg)
+        if gridlines:
+            draw_lonlat_grid(ax, grid, extent)
         if cfg["plot"]["coastlines"] and _COAST["ok"]:
             try:
                 import cartopy.feature as cf
@@ -351,7 +352,8 @@ def make_axes(fig, spec, grid, cfg, extent):
     ax.set_aspect("equal")
     ax.set_xticks([])
     ax.set_yticks([])
-    draw_lonlat_grid(ax, grid, extent, cfg)
+    if gridlines:
+        draw_lonlat_grid(ax, grid, extent)
     return ax
 
 
@@ -414,10 +416,8 @@ def nice_step(span, target=4):
     return steps[np.argmin(np.abs(np.log(steps / max(span / target, 1e-6))))]
 
 
-def draw_lonlat_grid(ax, grid, extent, cfg):
+def draw_lonlat_grid(ax, grid, extent):
     """Labelled longitude/latitude lines (contours of the lon and lat fields over the map extent)."""
-    if not cfg["plot"]["gridlines"]:
-        return
     try:
         from pyproj import CRS, Transformer
         crs = CRS.from_proj4(grid.proj4)
@@ -470,7 +470,7 @@ def draw_vector_panel(ax, grid, offset, cells, stride, min_count, kind, cfg):
               color="k", width=0.006, headwidth=4, headlength=4.5, edgecolor="w", linewidth=0.4, zorder=5)
 
 
-def plot_mean_figure(cells, offset, grid, cfg, title, min_count, config_extent=True, zoom=None, totals=None):
+def plot_mean_figure(cells, offset, grid, cfg, title, min_count, config_extent=True, zoom=1, totals=None, gridlines=False):
     """1x3 figure: (a) drift bias with direction-difference arrows, (b) model drift, (c) observed drift."""
     plt = get_pyplot()
     ny, nx = cells["cnt"].shape
@@ -481,7 +481,6 @@ def plot_mean_figure(cells, offset, grid, cfg, title, min_count, config_extent=T
         obs = np.where(ok, cells["sLo"] / cnt, np.nan)
         bias = mod - obs
     xe, ye = mesh_edges(grid, offset, (ny, nx))
-    zoom = cfg["plot"]["zoom_out_month"] if zoom is None else zoom
     extent = extent_from_edges(xe, ye, cfg, config_extent, zoom)
     stride = int(cfg["plot"]["arrow_stride"]) or max(1, int(round(max(ny, nx) * zoom / 20.0)))      # about 20 arrows across the panel
     vmax = np.nanpercentile(np.concatenate([mod[ok], obs[ok]]), 98) if ok.any() else 1.0
@@ -489,7 +488,7 @@ def plot_mean_figure(cells, offset, grid, cfg, title, min_count, config_extent=T
 
     fig = plt.figure(figsize=(19, 6.8))
     gs = fig.add_gridspec(1, 3, wspace=0.12)
-    axs = [make_axes(fig, gs[0, i], grid, cfg, extent) for i in range(3)]
+    axs = [make_axes(fig, gs[0, i], grid, cfg, extent, gridlines=gridlines) for i in range(3)]
     im_b = axs[0].pcolormesh(xe, ye, bias, cmap=get_cmap_balance(), vmin=-br, vmax=br, zorder=2)
     im_m = axs[1].pcolormesh(xe, ye, mod, cmap="viridis", vmin=0, vmax=vmax, zorder=2)
     axs[2].pcolormesh(xe, ye, obs, cmap="viridis", vmin=0, vmax=vmax, zorder=2)
@@ -574,7 +573,7 @@ def plot_polar_heatmap(summary, cfg, label):
     return fig
 
 
-def plot_bias_maps(summary, cfg, label):
+def plot_bias_maps(summary, cfg, label, zoom=1):
     """Mean drift bias per model grid cell for all, hot and cold points."""
     plt = get_pyplot()
     grid, c, ch = summary["grid"], summary["cells"], summary["cells_hot"]
@@ -596,7 +595,7 @@ def plot_bias_maps(summary, cfg, label):
         panels += [("Hot", hot_cnt, hot_sb, t_hot_n, t_hot_sb),
                    ("Cold", crop["cnt"] - hot_cnt, all_sb - hot_sb, t_all_n - t_hot_n, t_all_sb - t_hot_sb)]
     xe, ye = mesh_edges(grid, offset, (ny, nx))
-    extent = extent_from_edges(xe, ye, cfg, True, cfg["plot"]["zoom_out_month"])
+    extent = extent_from_edges(xe, ye, cfg, True, zoom)
     br = float(cfg["plot"]["bias_range"])
     fig = plt.figure(figsize=(6.2 * len(panels) + 1.2, 6.8))
     gs = fig.add_gridspec(1, len(panels), wspace=0.1)
@@ -698,7 +697,7 @@ def plot_scene(path, cfg, out_png):
     title = (f"Scene {t0} to {d['attrs']['end_time']}\ncount = {st['count']}; RMSE = {st['rmse']:.2f}; "
              f"RMS TE = {st['traj_error']:.2f} km/day")
     fig = plot_mean_figure(crop, offset, grid, cfg, title, cfg["plot"]["min_count_scene"], config_extent=False,
-                           zoom=cfg["plot"]["zoom_out_scene"])
+                           zoom=cfg["plot"]["zoom_out_scene"], gridlines=True)
     save_fig(fig, out_png)
     return True
 
@@ -761,7 +760,6 @@ def run_parallel(func, tasks, n_workers):
 
 def main():
     ap = make_parser("Monthly summaries, heatmaps and maps of collocated model and SAR drift.")
-    ap.add_argument("--scenes", action="store_true", help="also make one figure per scene") # TODO make config only
     ap.add_argument("--no-plots", action="store_true", help="only write the monthly summary files")
     ap.add_argument("--timing", action="store_true", help="print a timing summary") # TODO put always on
     args = ap.parse_args()
@@ -789,7 +787,7 @@ def main():
               f"pass 1 {tot['pass1']:.1f} s, pass 2 {tot['pass2']:.1f} s, writing summaries {tot['write']:.1f} s, "
               f"monthly figures {tot['plots']:.1f} s")
 
-    if (args.scenes or cfg["plot"]["scene_plots"]) and not args.no_plots:
+    if cfg["plot"]["scene_plots"] and not args.no_plots:
         tasks = []
         for d in args.model_data_dirs:
             scene_dir = os.path.join(all_dirs[d]["maps"], "scenes")

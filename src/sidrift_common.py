@@ -97,9 +97,7 @@ DEFAULTS = {
         "bias_range": 4.0,
         "min_count_month": 3,
         "min_count_scene": 1,
-        "zoom_out_month": 1, # TODO hard code to 1
         "zoom_out_scene": 3,
-        "gridlines": True, #TODO hard-code (on for scenes, off for monthly plots)
         },
     "time_series": {"group_by_month": False, "grouping_interval_days": 1, "min_count": 50},
 }
