@@ -3,7 +3,7 @@
 Collocate model and SAR-observed sea-ice drift.
 
 Usage:
-  python 1_collocate_model_drift.py CONFIG.toml MODEL_DATA_DIR START_DATE END_DATE
+  python 1_collocate_model_drift.py CONFIG.toml START_DATE END_DATE MODEL_DATA_DIR [MODEL_DATA_DIR ...]
                                     [--workers N] [--overwrite] [--timing]
 
 For every observation file (see sar_data.path, organised as yyyy/mm/*.nc) with a start date in the
@@ -14,7 +14,8 @@ trajectory and averaged over the model time levels in the trajectory period.
 
 One netCDF file per observation file is written to MODEL_DATA_DIR/<output.subdir>/1_collocated_drift/
 (under a temporary name, renamed when complete). Existing files are skipped unless --overwrite is given.
-The period is split into calendar months, which are processed in parallel with --workers.
+Several model directories can be given. The period is split into calendar months, and the
+(directory, month) tasks are processed in parallel with --workers.
 
 Requires: numpy, netCDF4, pyproj (and tomli on Python < 3.11)
 """
@@ -45,6 +46,7 @@ from sidrift_common import (
         read_var,
         secs,
         set_log_prefix,
+        task_label,
         )
 
 DEFAULT_OBS_PROJ = "+proj=stere +R=6370997 +lat_0=90 +lat_ts=70 +lon_0=0"
@@ -471,11 +473,13 @@ _STATE = {}      # per process: ModelData and projection transformers, reused be
 
 def run_chunk(task):
     cfg, model_dir, coll_dir, cs, ce, opts = task
-    set_log_prefix(f"[{cs:%Y-%m}] " if opts["prefix"] else "")
+    set_log_prefix(f"[{task_label(model_dir, cs, opts['multi'])}] " if opts["prefix"] else "")
     time_units = cfg["output"]["time_units"]
     timing = defaultdict(float) if opts["timing"] else None
 
-    if "model" not in _STATE:
+    if _STATE.get("dir") != model_dir:       # new model directory: drop the previous model and its caches
+        _STATE.clear()
+        _STATE["dir"] = model_dir
         t = time.perf_counter()
         model = ModelData(model_dir, cfg["model_data"], cs, ce)
         step_h = float(cfg.get("integration", {}).get("step_hours", min(1.0, model.time_res)))
@@ -489,18 +493,23 @@ def run_chunk(task):
     todo = [p for p in obs_files if opts["overwrite"] or not os.path.exists(collocated_path(coll_dir, p))]
     log(f"{cs} to {ce}: {len(obs_files)} observation files, {len(todo)} to process")
     n_new = sum(1 for p in todo if process_obs_file(p, model, coll_dir, time_units, transformers, timing))
-    return {"cs": cs, "n_files": len(obs_files), "n_new": n_new, "timing": dict(timing) if timing else None}
+    return {"dir": model_dir, "cs": cs, "n_files": len(obs_files), "n_new": n_new,
+            "timing": dict(timing) if timing else None}
 
 
 def print_timing(tm, t_wall, workers):
-    n = max(int(tm["scenes"]), 1)
+    n = int(tm["scenes"])
+    if n == 0:
+        print(f"\nTiming: no scenes were processed (existing files are skipped; use --overwrite to recompute), "
+              f"wall time {t_wall:.1f} s.")
+        return
     tot = max(tm["total"], 1e-9)
     g = lambda k: (tm[k], tm[k + "_cpu"])
     rows = [("read observations",) + g("obs_read"), ("project observations",) + g("transform"),
             ("read model levels (I/O)",) + g("model_read"),
             ("assemble model window", tm["window"] - tm["model_read"], tm["window_cpu"] - tm["model_read_cpu"]),
             ("integrate",) + g("integrate"), ("write collocated file",) + g("write")]
-    print(f"\nTiming: {int(tm['scenes'])} scenes processed, wall time {t_wall:.1f} s with {workers} worker(s)."
+    print(f"\nTiming: {n} scenes processed, wall time {t_wall:.1f} s with {workers} worker(s)."
           f"\nThe rows are summed over workers (model grid setup {tm['model_init']:.1f} s not included).")
     print("  cpu/wall near 100 %: the process was computing (or busy in the kernel);"
           " well below: it was waiting (I/O) or not scheduled\n")
@@ -519,39 +528,40 @@ def main():
     check_args(ap, args)
 
     cfg = load_config(args.config)
-    dirs = output_dirs(cfg, args.model_data_dir)
+    all_dirs = {d: output_dirs(cfg, d) for d in args.model_data_dirs}
     chunks = month_chunks(args.start_date, args.end_date)
-    n_workers = min(args.workers, len(chunks))
-    opts = {"overwrite": args.overwrite, "timing": args.timing, "prefix": n_workers > 1}
-    tasks = [(cfg, args.model_data_dir, dirs["coll"], cs, ce, opts) for cs, ce in chunks]
-    print(f"{len(chunks)} month(s), {n_workers} worker(s)")
+    tasks = [(d, cs, ce) for d in args.model_data_dirs for cs, ce in chunks]      # directory-major order
+    n_workers = min(args.workers, len(tasks))
+    multi = len(args.model_data_dirs) > 1
+    opts = {"overwrite": args.overwrite, "timing": args.timing, "prefix": n_workers > 1 or multi, "multi": multi}
+    jobs = [(cfg, d, all_dirs[d]["coll"], cs, ce, opts) for d, cs, ce in tasks]
+    print(f"{len(args.model_data_dirs)} model director{'ies' if multi else 'y'}, {len(chunks)} month(s), "
+          f"{n_workers} worker(s)")
 
     t_wall = time.perf_counter()
-    results = {}
+    results = []
     if n_workers > 1:
         # "spawn": each worker is a fresh process with its own netCDF/HDF5 state
         with ProcessPoolExecutor(max_workers=n_workers, mp_context=mp.get_context("spawn")) as ex:
-            futures = [ex.submit(run_chunk, t) for t in tasks]
+            futures = [ex.submit(run_chunk, j) for j in jobs]
             try:
                 for fut in as_completed(futures):
-                    r = fut.result()
-                    results[r["cs"]] = r
+                    results.append(fut.result())
             except BaseException:
                 for fut in futures:
                     fut.cancel()
                 raise
     else:
-        for t in tasks:
-            r = run_chunk(t)
-            results[r["cs"]] = r
+        results = [run_chunk(j) for j in jobs]
     t_wall = time.perf_counter() - t_wall
 
-    month_results = [results[cs] for cs, _ in chunks]
-    print(f"{sum(r['n_new'] for r in month_results)} scenes collocated, "
-          f"{sum(r['n_files'] for r in month_results)} observation files in the period; output in {dirs['coll']}")
+    for d in args.model_data_dirs:
+        rs = [r for r in results if r["dir"] == d]
+        print(f"{d}: {sum(r['n_new'] for r in rs)} scenes collocated, {sum(r['n_files'] for r in rs)} "
+              f"observation files in the period; output in {all_dirs[d]['coll']}")
     if args.timing:
         total = defaultdict(float)
-        for r in month_results:
+        for r in results:
             for k, v in (r["timing"] or {}).items():
                 total[k] += v
         print_timing(total, t_wall, n_workers)

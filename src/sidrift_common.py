@@ -17,6 +17,7 @@ import os
 import re
 import sys
 from collections import OrderedDict
+from scipy import ndimage
 
 import numpy as np
 from netCDF4 import Dataset
@@ -51,22 +52,34 @@ def log(*args):
     sys.stdout.flush()
 
 
-def make_parser(description):
+def make_parser(description, workers=True, overwrite=True):
     ap = argparse.ArgumentParser(description=description)
     ap.add_argument("config", help="TOML configuration file")
-    ap.add_argument("model_data_dir", help="model results directory; results go to <dir>/<output.subdir>/")
     ap.add_argument("start_date", type=dt.date.fromisoformat, help="first start date, YYYY-MM-DD (inclusive)")
     ap.add_argument("end_date", type=dt.date.fromisoformat, help="last start date, YYYY-MM-DD (inclusive)")
-    ap.add_argument("--workers", type=int, default=1, help="number of calendar months processed in parallel")
-    ap.add_argument("--overwrite", action="store_true", help="recompute existing output")
+    ap.add_argument("model_data_dirs", nargs="+", metavar="model_data_dir",
+                    help="one or more model results directories; results go to <dir>/<output.subdir>/")
+    if workers:
+        ap.add_argument("--workers", type=int, default=1,
+                        help="number of (directory, calendar month) tasks processed in parallel")
+    if overwrite:
+        ap.add_argument("--overwrite", action="store_true", help="recompute existing output")
     return ap
 
 
 def check_args(ap, args):
     if args.end_date < args.start_date:
         ap.error("end_date is before start_date")
-    if args.workers < 1:
+    if getattr(args, "workers", 1) < 1:
         ap.error("--workers must be at least 1")
+    missing = [d for d in args.model_data_dirs if not os.path.isdir(d)]
+    if missing:
+        ap.error("not a directory: " + ", ".join(missing))
+
+
+def task_label(model_dir, cs, multi):
+    """Log prefix for a (directory, month) task."""
+    return f"{os.path.basename(os.path.normpath(model_dir))} {cs:%Y-%m}" if multi else f"{cs:%Y-%m}"
 
 
 DEFAULTS = {
@@ -244,22 +257,43 @@ def read_collocated(path, cfg):
     return out
 
 
-# ---------------------------------------------------------------------------
-# Hot region
-# ---------------------------------------------------------------------------
+def hot_mask(counts, hot_percentile, n_iter_open_close=2, structure=None):
+    """Mask the densest bins, adding bins until they reach the target mass."""
+    mass_fraction = hot_percentile / 100
+    if not 0 < mass_fraction <= 1:
+        raise ValueError("mass_fraction must be in (0, 1]")
 
-def hot_threshold(counts, percentile):
-    """Density threshold: the given percentile of the non-empty bins of the 2D speed histogram."""
-    nz = counts[counts > 0]
-    return np.percentile(nz, percentile) if nz.size else np.inf
+    flat = counts.ravel()
+    occupied = np.flatnonzero(flat > 0)
+    mask_flat = np.zeros(flat.size, dtype=bool)
 
+    if occupied.size == 0:
+        return mask_flat.reshape(counts.shape)
 
-def hot_mask(Lm, Lo, counts, threshold, edges):
-    """True for points whose (model speed, observed speed) bin has a density at or above the threshold."""
-    nb = len(edges) - 1
-    i_mod = np.clip(np.digitize(Lm, edges) - 1, 0, nb - 1)
-    i_obs = np.clip(np.digitize(Lo, edges) - 1, 0, nb - 1)
-    return counts[i_mod, i_obs] >= threshold
+    # Stable ordering makes the choice reproducible if bins tie.
+    order = occupied[np.argsort(-flat[occupied], kind="stable")]
+    cumulative = np.cumsum(flat[order])
+    n_bins = np.searchsorted(
+        cumulative, mass_fraction * cumulative[-1], side="left"
+    ) + 1
+
+    mask_flat[order[:n_bins]] = True
+    mask = mask_flat.reshape(counts.shape)
+
+    # Clean hot region (fill small holes/rm small patches)
+    if structure is None:
+        structure = ndimage.generate_binary_structure(2, 1)
+    for _ in range(n_iter_open_close):
+        mask = ndimage.binary_opening(mask, structure=structure) # erode then dilate, to remove small hot patches
+        mask = ndimage.binary_closing(mask, structure=structure) # dilate then erode, to fill small holes in hot region
+
+    # Get biggest region
+    labels, n_labels = ndimage.label(mask, structure=structure)
+    if n_labels:
+        sizes = np.bincount(labels.ravel())
+        sizes[0] = 0  # Exclude background
+        mask = labels == sizes.argmax()
+    return mask
 
 
 # ---------------------------------------------------------------------------
