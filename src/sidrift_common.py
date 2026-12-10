@@ -85,10 +85,22 @@ def task_label(model_dir, cs, multi):
 DEFAULTS = {
     "filters": {"sic_threshold": 0.15, "max_velocity": 30.0},          # max_velocity: observed, km/day
     "integration": {},
-    "hot_region": {"enabled": False, "percentile": 50.0},
-    "plot": {"heatmaps": True, "direction_heatmaps": True, "bias_maps": True, "scalar_histograms": True,
-             "scene_plots": False, "coastlines": True, "arrow_stride": 0, "bias_range": 4.0,
-             "min_count_month": 3, "min_count_scene": 1},
+    "hot_region": {"enabled": False, "percentile": 70.0},
+    "plot": {
+        "heatmaps": True,
+        "direction_heatmaps": True,
+        "bias_maps": True,
+        "scalar_histograms": True,
+        "scene_plots": False,
+        "coastlines": True,
+        "arrow_stride": 0,
+        "bias_range": 4.0,
+        "min_count_month": 3,
+        "min_count_scene": 1,
+        "zoom_out_month": 1, # TODO hard code to 1
+        "zoom_out_scene": 3,
+        "gridlines": True, #TODO hard-code (on for scenes, off for monthly plots)
+        },
     "time_series": {"group_by_month": False, "grouping_interval_days": 1, "min_count": 50},
 }
 

@@ -523,7 +523,7 @@ def print_timing(tm, t_wall, workers):
 
 def main():
     ap = make_parser("Collocate model drift with SAR-observed drift trajectories.")
-    ap.add_argument("--timing", action="store_true", help="print timing per scene and a summary")
+    ap.add_argument("--timing", action="store_true", help="print timing per scene and a summary") # TODO always on
     args = ap.parse_args()
     check_args(ap, args)
 

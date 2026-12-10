@@ -761,9 +761,9 @@ def run_parallel(func, tasks, n_workers):
 
 def main():
     ap = make_parser("Monthly summaries, heatmaps and maps of collocated model and SAR drift.")
-    ap.add_argument("--scenes", action="store_true", help="also make one figure per scene")
+    ap.add_argument("--scenes", action="store_true", help="also make one figure per scene") # TODO make config only
     ap.add_argument("--no-plots", action="store_true", help="only write the monthly summary files")
-    ap.add_argument("--timing", action="store_true", help="print a timing summary")
+    ap.add_argument("--timing", action="store_true", help="print a timing summary") # TODO put always on
     args = ap.parse_args()
     check_args(ap, args)
     cfg = load_config(args.config)
