@@ -156,8 +156,6 @@ def build_summary(files, cs, ce, cfg):
     summary["hot_region_mask"] = hot_mask(summary["hist"], cfg["hot_region"]["percentile"]) if hot_on else np.ones(summary["hist"].shape, dtype=bool)
     if hot_on and summary["n_valid"] > 0:
         hot = summary["hot_region_mask"]
-        print(summary["hist"][hot].min())
-        print(summary["hist"][hot].max())
         log(f"  hot region (percentile {cfg['hot_region']['percentile']} of the non-empty bins): threshold "
             f"counts; {int(hot.sum())} of {int((summary['hist'] > 0).sum())} non-empty bins, "
             f"{100.0 * summary['hist'][hot].sum() / summary['hist'].sum():.0f} % of the {summary['n_valid']} valid points")
@@ -777,49 +775,51 @@ def run_parallel(func, tasks, n_workers):
         results = [func(t) for t in tasks]
     return results
 
+def run(config, start_date, end_date, model_data_dirs, workers=1, overwrite=False, no_plots=False, timing=True):
+    cfg = load_config(config)
+    all_dirs = {d: output_dirs(cfg, d) for d in model_data_dirs}
 
-def main():
-    ap = make_parser("Monthly summaries, heatmaps and maps of collocated model and SAR drift.")
-    ap.add_argument("--no-plots", action="store_true", help="only write the monthly summary files")
-    ap.add_argument("--timing", action="store_true", help="print a timing summary") # TODO put always on
-    args = ap.parse_args()
-    check_args(ap, args)
-    cfg = load_config(args.config)
-    all_dirs = {d: output_dirs(cfg, d) for d in args.model_data_dirs}
-
-    chunks = month_chunks(args.start_date, args.end_date)
-    jobs_dirs = [(d, cs, ce) for d in args.model_data_dirs for cs, ce in chunks]
-    n_workers = min(args.workers, len(jobs_dirs))
-    multi = len(args.model_data_dirs) > 1
-    opts = {"overwrite": args.overwrite, "no_plots": args.no_plots, "prefix": n_workers > 1 or multi, "multi": multi}
-    print(f"{len(args.model_data_dirs)} model director{'ies' if multi else 'y'}, {len(chunks)} month(s), "
+    chunks = month_chunks(start_date, end_date)
+    jobs_dirs = [(d, cs, ce) for d in model_data_dirs for cs, ce in chunks]
+    n_workers = min(workers, len(jobs_dirs))
+    multi = len(model_data_dirs) > 1
+    opts = {"overwrite": overwrite, "no_plots": no_plots, "prefix": n_workers > 1 or multi, "multi": multi}
+    print(f"{len(model_data_dirs)} model director{'ies' if multi else 'y'}, {len(chunks)} month(s), "
           f"{n_workers} worker(s)")
     t_wall = time.perf_counter()
     results = run_parallel(run_month, [(cfg, all_dirs[d], cs, ce, opts) for d, cs, ce in jobs_dirs], n_workers)
     t_wall = time.perf_counter() - t_wall
-    for d in args.model_data_dirs:
+    for d in model_data_dirs:
         rs = [r for r in results if r["root"] == all_dirs[d]["root"]]
         print(f"{d}: {sum(r['recomputed'] for r in rs)} monthly summaries (re)computed, "
               f"{sum(r['n_files'] for r in rs)} scenes in the period; output in {all_dirs[d]['maps']}")
-    if args.timing:
+    if timing:
         tot = {k: sum(r["timing"][k] for r in results) for k in ("pass1", "pass2", "write", "plots")}
         print(f"\nTiming (summed over workers; wall time {t_wall:.1f} s with {n_workers} worker(s)): "
               f"pass 1 {tot['pass1']:.1f} s, pass 2 {tot['pass2']:.1f} s, writing summaries {tot['write']:.1f} s, "
               f"monthly figures {tot['plots']:.1f} s")
 
-    if cfg["plot"]["scene_plots"] and not args.no_plots:
+    if cfg["plot"]["scene_plots"] and not no_plots:
         tasks = []
-        for d in args.model_data_dirs:
+        for d in model_data_dirs:
             scene_dir = os.path.join(all_dirs[d]["maps"], "scenes")
             os.makedirs(scene_dir, exist_ok=True)
-            for f in find_collocated_files(all_dirs[d]["coll"], args.start_date, args.end_date):
+            for f in find_collocated_files(all_dirs[d]["coll"], start_date, end_date):
                 png = os.path.join(scene_dir, os.path.basename(f).replace("_eval.nc", ".png"))
-                if args.overwrite or not os.path.exists(png):
+                if overwrite or not os.path.exists(png):
                     tasks.append((cfg, f, png))
         print(f"{len(tasks)} scene figures to make")
         t = time.perf_counter()
-        n = run_parallel(run_scene, tasks, min(args.workers, max(len(tasks), 1)))
+        n = run_parallel(run_scene, tasks, min(workers, max(len(tasks), 1)))
         print(f"{sum(bool(x) for x in n)} scene figures made in {time.perf_counter() - t:.1f} s")
+
+
+def main():
+    ap = make_parser("Monthly summaries, heatmaps and maps of collocated model and SAR drift.")
+    ap.add_argument("--no-plots", action="store_true", help="only write the monthly summary files")
+    args = ap.parse_args()
+    check_args(ap, args)
+    run(**vars(args))
 
 
 if __name__ == "__main__":

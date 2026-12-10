@@ -216,36 +216,40 @@ def save_fig(fig, path):
     get_pyplot().close(fig)
 
 
-def main():
-    ap = make_parser("Error statistics time series of model vs SAR drift.", workers=False, overwrite=False)
-    args = ap.parse_args()
-    check_args(ap, args)
-    cfg = load_config(args.config)
+def run(config, start_date, end_date, model_data_dirs):
+    cfg = load_config(config)
     ts = cfg["time_series"]
     min_count = ts["min_count"]
-    tag = f"{args.start_date:%Y%m%d}-{args.end_date:%Y%m%d}"
-    intervals = make_intervals(args.start_date, args.end_date, ts["group_by_month"], ts["grouping_interval_days"])
+    tag = f"{start_date:%Y%m%d}-{end_date:%Y%m%d}"
+    intervals = make_intervals(start_date, end_date, ts["group_by_month"], ts["grouping_interval_days"])
 
-    for model_dir in args.model_data_dirs:
+    for model_dir in model_data_dirs:
         dirs = output_dirs(cfg, model_dir)
         print(f"{model_dir}")
-        sums, found, hot_enabled, percentiles = load_daily_sums(dirs["maps"], args.start_date, args.end_date, cfg)
+        sums, found, hot_enabled, percentiles = load_daily_sums(dirs["maps"], start_date, end_date, cfg)
         if found == 0:
             log("  no summary files found; run 2_plot_maps_heat_maps.py first")
             continue
-        stats = interval_stats(sums["all"], intervals, args.start_date)
+        stats = interval_stats(sums["all"], intervals, start_date)
         path = os.path.join(dirs["series"], f"{FILE_PREFIX}_{tag}_errors.nc")
         write_series(path, intervals, stats, cfg, model_dir)
         print(f"  saved {path}")
         save_fig(plot_overview(read_series(path), min_count), os.path.join(dirs["series"], f"{FILE_PREFIX}_overview_{tag}.png"))
 
         if cfg["hot_region"]["enabled"] and hot_enabled:
-            stats_hot = interval_stats(sums["hot"], intervals, args.start_date)
+            stats_hot = interval_stats(sums["hot"], intervals, start_date)
             path_hot = os.path.join(dirs["series"], f"{FILE_PREFIX}_hot_region_{tag}_errors.nc")
             write_series(path_hot, intervals, stats_hot, cfg, model_dir, hot_percentile=percentiles[0])
             print(f"  saved {path_hot}")
             save_fig(plot_comparison(read_series(path), read_series(path_hot), min_count),
                      os.path.join(dirs["series"], f"{FILE_PREFIX}_comparison_{tag}.png"))
+
+
+def main():
+    ap = make_parser("Error statistics time series of model vs SAR drift.", workers=False, overwrite=False)
+    args = ap.parse_args()
+    check_args(ap, args)
+    run(**vars(args))
 
 
 if __name__ == "__main__":

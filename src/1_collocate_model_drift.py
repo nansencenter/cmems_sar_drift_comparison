@@ -519,20 +519,17 @@ def print_timing(tm, t_wall, workers):
           f"{int(tm['levels_cached'])}")
 
 
-def main():
-    ap = make_parser("Collocate model drift with SAR-observed drift trajectories.")
-    args = ap.parse_args()
-    check_args(ap, args)
+def run(config, start_date, end_date, model_data_dirs, workers=1, overwrite=False):
 
-    cfg = load_config(args.config)
-    all_dirs = {d: output_dirs(cfg, d) for d in args.model_data_dirs}
-    chunks = month_chunks(args.start_date, args.end_date)
-    tasks = [(d, cs, ce) for d in args.model_data_dirs for cs, ce in chunks]      # directory-major order
-    n_workers = min(args.workers, len(tasks))
-    multi = len(args.model_data_dirs) > 1
-    opts = {"overwrite": args.overwrite, "prefix": n_workers > 1 or multi, "multi": multi}
+    cfg = load_config(config)
+    all_dirs = {d: output_dirs(cfg, d) for d in model_data_dirs}
+    chunks = month_chunks(start_date, end_date)
+    tasks = [(d, cs, ce) for d in model_data_dirs for cs, ce in chunks]      # directory-major order
+    n_workers = min(workers, len(tasks))
+    multi = len(model_data_dirs) > 1
+    opts = {"overwrite": overwrite, "prefix": n_workers > 1 or multi, "multi": multi}
     jobs = [(cfg, d, all_dirs[d]["coll"], cs, ce, opts) for d, cs, ce in tasks]
-    print(f"{len(args.model_data_dirs)} model director{'ies' if multi else 'y'}, {len(chunks)} month(s), "
+    print(f"{len(model_data_dirs)} model director{'ies' if multi else 'y'}, {len(chunks)} month(s), "
           f"{n_workers} worker(s)")
 
     t_wall = time.perf_counter()
@@ -552,7 +549,7 @@ def main():
         results = [run_chunk(j) for j in jobs]
     t_wall = time.perf_counter() - t_wall
 
-    for d in args.model_data_dirs:
+    for d in model_data_dirs:
         rs = [r for r in results if r["dir"] == d]
         print(f"{d}: {sum(r['n_new'] for r in rs)} scenes collocated, {sum(r['n_files'] for r in rs)} "
               f"observation files in the period; output in {all_dirs[d]['coll']}")
@@ -563,6 +560,13 @@ def main():
         for k, v in (r["timing"] or {}).items():
             total[k] += v
     print_timing(total, t_wall, n_workers)
+
+
+def main():
+    ap = make_parser("Collocate model drift with SAR-observed drift trajectories.")
+    args = ap.parse_args()
+    check_args(ap, args)
+    run(**vars(args))
 
 
 if __name__ == "__main__":
