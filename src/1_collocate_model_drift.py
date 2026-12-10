@@ -389,10 +389,10 @@ def write_collocated(path, data, model, t0, t1, duration, obs_path):
             v[:] = data[name]
 
 
-def process_obs_file(path, model, coll_dir, time_units, transformers, timing=None):
+def process_obs_file(path, model, coll_dir, time_units, transformers, timing):
     """Returns the output path, or None if the file was skipped.
-    If `timing` (a defaultdict(float)) is given, per-scene timings are printed and added to it."""
-    tm = defaultdict(float) if timing is not None else None
+    Per-scene timings are printed and added to timing. """
+    tm = defaultdict(float)
     model.timing = tm
     t_start = time.perf_counter()
     out = None
@@ -401,16 +401,15 @@ def process_obs_file(path, model, coll_dir, time_units, transformers, timing=Non
         return out
     finally:
         model.timing = None
-        if tm is not None:
-            tm["total"] = time.perf_counter() - t_start
-            tm["scenes"] = 1.0 if out else 0.0
-            if out:
-                log("    timing: obs {:.2f}s  transform {:.2f}s  model read {:.2f}s  window other {:.2f}s  "
-                    "integrate {:.2f}s  write {:.2f}s".format(
-                        tm["obs_read"], tm["transform"], tm["model_read"],
-                        tm["window"] - tm["model_read"], tm["integrate"], tm["write"]))
-            for k, v in tm.items():
-                timing[k] += v
+        tm["total"] = time.perf_counter() - t_start
+        tm["scenes"] = 1.0 if out else 0.0
+        if out:
+            log("    timing: obs {:.2f}s  transform {:.2f}s  model read {:.2f}s  window other {:.2f}s  "
+                "integrate {:.2f}s  write {:.2f}s".format(
+                    tm["obs_read"], tm["transform"], tm["model_read"],
+                    tm["window"] - tm["model_read"], tm["integrate"], tm["write"]))
+        for k, v in tm.items():
+            timing[k] += v
 
 
 def _process_obs_file(path, model, coll_dir, time_units, transformers, tm):
@@ -475,7 +474,7 @@ def run_chunk(task):
     cfg, model_dir, coll_dir, cs, ce, opts = task
     set_log_prefix(f"[{task_label(model_dir, cs, opts['multi'])}] " if opts["prefix"] else "")
     time_units = cfg["output"]["time_units"]
-    timing = defaultdict(float) if opts["timing"] else None
+    timing = defaultdict(float)
 
     if _STATE.get("dir") != model_dir:       # new model directory: drop the previous model and its caches
         _STATE.clear()
@@ -485,8 +484,7 @@ def run_chunk(task):
         step_h = float(cfg.get("integration", {}).get("step_hours", min(1.0, model.time_res)))
         model.step = 3600.0 * min(step_h, model.time_res)
         _STATE["model"], _STATE["transformers"] = model, {}
-        if timing is not None:
-            timing["model_init"] += time.perf_counter() - t
+        timing["model_init"] += time.perf_counter() - t
     model, transformers = _STATE["model"], _STATE["transformers"]
 
     obs_files = find_obs_files(cfg["sar_data"]["path"], cs, ce)
@@ -494,7 +492,7 @@ def run_chunk(task):
     log(f"{cs} to {ce}: {len(obs_files)} observation files, {len(todo)} to process")
     n_new = sum(1 for p in todo if process_obs_file(p, model, coll_dir, time_units, transformers, timing))
     return {"dir": model_dir, "cs": cs, "n_files": len(obs_files), "n_new": n_new,
-            "timing": dict(timing) if timing else None}
+            "timing": dict(timing)}
 
 
 def print_timing(tm, t_wall, workers):
@@ -523,7 +521,6 @@ def print_timing(tm, t_wall, workers):
 
 def main():
     ap = make_parser("Collocate model drift with SAR-observed drift trajectories.")
-    ap.add_argument("--timing", action="store_true", help="print timing per scene and a summary") # TODO always on
     args = ap.parse_args()
     check_args(ap, args)
 
@@ -533,7 +530,7 @@ def main():
     tasks = [(d, cs, ce) for d in args.model_data_dirs for cs, ce in chunks]      # directory-major order
     n_workers = min(args.workers, len(tasks))
     multi = len(args.model_data_dirs) > 1
-    opts = {"overwrite": args.overwrite, "timing": args.timing, "prefix": n_workers > 1 or multi, "multi": multi}
+    opts = {"overwrite": args.overwrite, "prefix": n_workers > 1 or multi, "multi": multi}
     jobs = [(cfg, d, all_dirs[d]["coll"], cs, ce, opts) for d, cs, ce in tasks]
     print(f"{len(args.model_data_dirs)} model director{'ies' if multi else 'y'}, {len(chunks)} month(s), "
           f"{n_workers} worker(s)")
@@ -559,12 +556,13 @@ def main():
         rs = [r for r in results if r["dir"] == d]
         print(f"{d}: {sum(r['n_new'] for r in rs)} scenes collocated, {sum(r['n_files'] for r in rs)} "
               f"observation files in the period; output in {all_dirs[d]['coll']}")
-    if args.timing:
-        total = defaultdict(float)
-        for r in results:
-            for k, v in (r["timing"] or {}).items():
-                total[k] += v
-        print_timing(total, t_wall, n_workers)
+
+    # print summary of timings
+    total = defaultdict(float)
+    for r in results:
+        for k, v in (r["timing"] or {}).items():
+            total[k] += v
+    print_timing(total, t_wall, n_workers)
 
 
 if __name__ == "__main__":
