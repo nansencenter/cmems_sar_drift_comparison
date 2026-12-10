@@ -88,7 +88,10 @@ DEFAULTS = {
     "hot_region": {"enabled": False, "percentile": 70.0},
     "plot": {
         "heatmaps": True,
+        "num_bins_heatmaps": 50,
         "direction_heatmaps": True,
+        "num_r_bins_heatmaps": 50,
+        "num_th_bins_heatmaps": 180,
         "bias_maps": True,
         "scalar_histograms": True,
         "scene_plots": False,
@@ -206,8 +209,15 @@ def find_collocated_files(coll_dir, start, end):
 # ---------------------------------------------------------------------------
 
 def bin_edges(cfg):
-    """Drift speed bin edges (km/day) for the heatmaps: 99 bins up to the velocity filter limit."""
-    return np.linspace(0, cfg["filters"]["max_velocity"], 100)
+    """Drift speed bin edges (km/day) for the heatmaps. Set max velocity and number of bins in the config file."""
+    return np.linspace(0, cfg["filters"]["max_velocity"], cfg["plot"]["num_bins_heatmaps"])
+
+
+def polar_bin_edges(cfg):
+    """Bin edges for the polar heatmaps. Set number of bins in ratio and theta coordinates in the config file."""
+    r_edges = np.linspace(0.01, 2, cfg["plot"]["num_r_bins_heatmaps"])
+    th_edges = np.linspace(0, 2 * np.pi, cfg["plot"]["num_th_bins_heatmaps"])
+    return r_edges, th_edges
 
 
 def bearing(dx, dy):

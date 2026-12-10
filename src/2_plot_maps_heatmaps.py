@@ -45,6 +45,7 @@ from sidrift_common import (
         Grid,
         bearing,
         bin_edges,
+        polar_bin_edges,
         check_args,
         find_collocated_files,
         hot_mask,
@@ -63,8 +64,6 @@ from sidrift_common import (
         title_stats,
         )
 
-POLAR_R_EDGES = np.linspace(0.01, 2, 100)
-POLAR_TH_EDGES = np.linspace(0, 2 * np.pi, 300)
 CELL_NAMES = ["cnt", "sdXm", "sdYm", "sdXo", "sdYo", "sLm", "sLo"]    # gridded sums, all points
 N_SCALAR_BINS = 30
 
@@ -93,18 +92,35 @@ def sparse_cell_sums(grid, d, weights):
 # ---------------------------------------------------------------------------
 
 def build_summary(files, cs, ce, cfg):
+
     edges = bin_edges(cfg)
-    nb = len(edges) - 1
+    polar_r_edges, polar_th_edges = polar_bin_edges(cfg)
+
+    nbins = len(edges) - 1
     days = [cs + dt.timedelta(days=k) for k in range((ce - cs).days + 1)]
     day_index = {d: i for i, d in enumerate(days)}
     names = scalar_names(cfg)
     hot_on = bool(cfg["hot_region"]["enabled"])
     t_start = time.perf_counter()
 
-    summary = {"hist": np.zeros((nb, nb)), "polar": np.zeros((len(POLAR_TH_EDGES) - 1, len(POLAR_R_EDGES) - 1)),
-         "sums_all": np.zeros((len(SUM_NAMES), len(days))), "sums_hot": np.zeros((len(SUM_NAMES), len(days))),
-         "n_all": 0, "n_valid": 0, "grid": None, "cells": {}, "cells_hot": {}, "units": {}, "attrs": {},
-         "smin": {n: np.inf for n in names}, "smax": {n: -np.inf for n in names}}
+    summary = {
+            "hist": np.zeros((nbins, nbins)),
+            "polar": np.zeros((len(polar_th_edges) - 1, len(polar_r_edges) - 1)),
+             "sums_all": np.zeros((len(SUM_NAMES), len(days))),
+             "sums_hot": np.zeros((len(SUM_NAMES), len(days))),
+             "n_all": 0,
+             "n_valid": 0,
+             "grid": None,
+             "cells": {},
+             "cells_hot": {},
+             "units": {},
+             "attrs": {},
+             "smin": {n: np.inf for n in names},
+             "smax": {n: -np.inf for n in names},
+             "bin_edges": edges,
+             "polar_ratio_edges": polar_r_edges,
+             "polar_theta_edges": polar_th_edges,
+             }
 
     # ---- pass 1
     for f in files:
@@ -127,7 +143,7 @@ def build_summary(files, cs, ce, cfg):
         sel = d["Lo"] > 0.01
         ratio = d["Lm"][sel] / d["Lo"][sel]
         dth = np.mod(bearing(d["dXm"][sel], d["dYm"][sel]) - bearing(d["dXo"][sel], d["dYo"][sel]), 2 * np.pi)
-        summary["polar"] += np.histogram2d(dth, ratio, bins=[POLAR_TH_EDGES, POLAR_R_EDGES])[0]
+        summary["polar"] += np.histogram2d(dth, ratio, bins=[polar_th_edges, polar_r_edges])[0]
         summary["sums_all"][:, i_day] += point_sums(d["Lm"], d["Lo"], d["dXm"], d["dXo"], d["dYm"], d["dYo"])
         uniq, sums = sparse_cell_sums(summary["grid"], d, cell_weights(d))
         for k in CELL_NAMES:
@@ -154,14 +170,14 @@ def build_summary(files, cs, ce, cfg):
     if hot_on and summary["n_valid"] > 0:
         def points_in_hot_bins(Lm, Lo, hot_bin_mask, edges):
             """Return a 1D mask identifying points that fall in selected 2D bins."""
-            nb = len(edges) - 1
+            nbins = len(edges) - 1
 
             i_mod = np.digitize(Lm, edges) - 1
             i_obs = np.digitize(Lo, edges) - 1
 
             # Match the clipping behavior of the old hot_mask.
-            i_mod = np.clip(i_mod, 0, nb - 1)
-            i_obs = np.clip(i_obs, 0, nb - 1)
+            i_mod = np.clip(i_mod, 0, nbins - 1)
+            i_obs = np.clip(i_obs, 0, nbins - 1)
 
             return hot_bin_mask[i_mod, i_obs]
 
@@ -208,11 +224,13 @@ def write_summary(path, summary, cs, ce, cfg, n_files):
             ds.sum_names = ",".join(SUM_NAMES)
             for k, v in summary["attrs"].items():
                 ds.setncattr(k, v)
-            nb = summary["hist"].shape[0]
-            for name, size in (("bin_mod", nb), ("bin_obs", nb), ("bin_edge", nb + 1), ("day", len(days)),
-                               ("sum", len(SUM_NAMES)), ("theta", len(POLAR_TH_EDGES) - 1),
-                               ("ratio", len(POLAR_R_EDGES) - 1), ("theta_edge", len(POLAR_TH_EDGES)),
-                               ("ratio_edge", len(POLAR_R_EDGES)), ("y", g.ny), ("x", g.nx),
+            nbins = summary["hist"].shape[0]
+            polar_r_edges = summary["polar_ratio_edges"]
+            polar_th_edges = summary["polar_theta_edges"]
+            for name, size in (("bin_mod", nbins), ("bin_obs", nbins), ("bin_edge", nbins + 1), ("day", len(days)),
+                               ("sum", len(SUM_NAMES)), ("theta", len(polar_th_edges) - 1),
+                               ("ratio", len(polar_r_edges) - 1), ("theta_edge", len(polar_th_edges)),
+                               ("ratio_edge", len(polar_r_edges)), ("y", g.ny), ("x", g.nx),
                                ("sbin", N_SCALAR_BINS), ("sbin_edge", N_SCALAR_BINS + 1)):
                 ds.createDimension(name, size)
 
@@ -224,12 +242,12 @@ def write_summary(path, summary, cs, ce, cfg, n_files):
 
             put("time", ("day",), [date2num(dt.datetime(d.year, d.month, d.day), time_units) for d in days],
                 units=time_units)
-            put("bin_edges", ("bin_edge",), bin_edges(cfg), units="km/day")
+            put("bin_edges", ("bin_edge",), summary["bin_edges"], units="km/day")
             put("hist", ("bin_mod", "bin_obs"), summary["hist"], description="counts; rows: model speed, columns: observed speed")
             put("hot_region_mask", ("bin_mod", "bin_obs"), summary["hot_region_mask"], description="mask for hot region of histogram; rows: model speed, columns: observed speed")
             put("polar_hist", ("theta", "ratio"), summary["polar"])
-            put("polar_theta_edges", ("theta_edge",), POLAR_TH_EDGES)
-            put("polar_ratio_edges", ("ratio_edge",), POLAR_R_EDGES)
+            put("polar_theta_edges", ("theta_edge",), polar_th_edges, units="1")
+            put("polar_ratio_edges", ("ratio_edge",), polar_r_edges, units="1")
             put("sums_all", ("sum", "day"), summary["sums_all"])
             put("sums_hot", ("sum", "day"), summary["sums_hot"])
             for k, a in summary["cells"].items():
@@ -252,7 +270,7 @@ def load_summary(path, cfg):
     summary = {}
     with Dataset(path) as ds:
         summary["attrs"] = {k: ds.getncattr(k) for k in ds.ncattrs()}
-        for k in ("hist", "hot_region_mask", "polar_hist", "sums_all", "sums_hot", "bin_edges", "time"):
+        for k in ("hist", "hot_region_mask", "polar_hist", "sums_all", "sums_hot", "bin_edges", "time", "polar_ratio_edges", "polar_theta_edges"):
             summary[k] = read_var(ds, k)
         summary["cells"] = {k: read_var(ds, f"cell_{k}") for k in CELL_NAMES}
         summary["cells_hot"] = {k: read_var(ds, f"cell_hot_{k}") for k in ("cnt", "sbias")}
@@ -552,10 +570,12 @@ def plot_heatmap(summary, cfg, label):
 def plot_polar_heatmap(summary, cfg, label):
     plt = get_pyplot()
     h = summary["polar_hist"]
-    dens = h / (h.sum() * np.diff(POLAR_TH_EDGES)[0] * np.diff(POLAR_R_EDGES)[0]) if h.sum() else h
+    polar_th_edges = summary["polar_theta_edges"]
+    polar_r_edges = summary["polar_ratio_edges"]
+    dens = h / (h.sum() * np.diff(polar_th_edges)[0] * np.diff(polar_r_edges)[0]) if h.sum() else h
     fig = plt.figure(figsize=(8, 7.5))
     ax = fig.add_subplot(111, polar=True)
-    dth, rr = np.meshgrid(POLAR_TH_EDGES, POLAR_R_EDGES)
+    dth, rr = np.meshgrid(polar_th_edges, polar_r_edges)
     im = ax.pcolormesh(dth, rr, dens.T, cmap="magma", vmin=0, vmax=np.percentile(dens, 97.5))
     ax.plot(0, 1, "+g", markersize=15)
     ax.set_theta_zero_location("N")
