@@ -4,7 +4,7 @@ Collocate model and SAR-observed sea-ice drift.
 
 Usage:
   python 1_collocate_model_drift.py CONFIG.toml START_DATE END_DATE MODEL_DATA_DIR [MODEL_DATA_DIR ...]
-                                    [--workers N] [--overwrite] [--timing]
+                                    [--workers N] [--overwrite]
 
 For every observation file (see sar_data.path, organised as yyyy/mm/*.nc) with a start date in the
 period, a virtual buoy is started at each observed start position and integrated through the model

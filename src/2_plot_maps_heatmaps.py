@@ -4,7 +4,7 @@ Monthly summaries, heatmaps and maps of the collocated model/SAR drift, and opti
 
 Usage:
   python 2_plot_maps_heat_maps.py CONFIG.toml START_DATE END_DATE MODEL_DATA_DIR [MODEL_DATA_DIR ...]
-                                  [--workers N] [--overwrite] [--scenes] [--no-plots] [--timing]
+                                  [--workers N] [--overwrite] [--no-plots]
 
 The period is split into calendar months, and the (directory, month) tasks run in parallel with --workers.
 For each month the collocated files of
@@ -775,7 +775,7 @@ def run_parallel(func, tasks, n_workers):
         results = [func(t) for t in tasks]
     return results
 
-def run(config, start_date, end_date, model_data_dirs, workers=1, overwrite=False, no_plots=False, timing=True):
+def run(config, start_date, end_date, model_data_dirs, workers=1, overwrite=False, no_plots=False):
     cfg = load_config(config)
     all_dirs = {d: output_dirs(cfg, d) for d in model_data_dirs}
 
@@ -793,11 +793,11 @@ def run(config, start_date, end_date, model_data_dirs, workers=1, overwrite=Fals
         rs = [r for r in results if r["root"] == all_dirs[d]["root"]]
         print(f"{d}: {sum(r['recomputed'] for r in rs)} monthly summaries (re)computed, "
               f"{sum(r['n_files'] for r in rs)} scenes in the period; output in {all_dirs[d]['maps']}")
-    if timing:
-        tot = {k: sum(r["timing"][k] for r in results) for k in ("pass1", "pass2", "write", "plots")}
-        print(f"\nTiming (summed over workers; wall time {t_wall:.1f} s with {n_workers} worker(s)): "
-              f"pass 1 {tot['pass1']:.1f} s, pass 2 {tot['pass2']:.1f} s, writing summaries {tot['write']:.1f} s, "
-              f"monthly figures {tot['plots']:.1f} s")
+
+    tot = {k: sum(r["timing"][k] for r in results) for k in ("pass1", "pass2", "write", "plots")}
+    print(f"\nTiming (summed over workers; wall time {t_wall:.1f} s with {n_workers} worker(s)): "
+          f"pass 1 {tot['pass1']:.1f} s, pass 2 {tot['pass2']:.1f} s, writing summaries {tot['write']:.1f} s, "
+          f"monthly figures {tot['plots']:.1f} s")
 
     if cfg["plot"]["scene_plots"] and not no_plots:
         tasks = []

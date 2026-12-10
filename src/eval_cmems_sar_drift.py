@@ -5,7 +5,7 @@ summaries, heatmaps and maps (2), and save the error statistics time series (3).
 
 Usage:
   python run_sar_evaluation.py CONFIG.toml START_DATE END_DATE MODEL_DATA_DIR [MODEL_DATA_DIR ...]
-         [--workers N] [--overwrite] [--timing] [--scenes] [--no-plots] [--stages 1 2 3] [--test]
+         [--workers N] [--overwrite] [--no-plots] [--stages 1 2 3]
 
   --workers N   (directory, month) tasks of stages 1 and 2 run N at a time
   --overwrite   recompute existing output of stages 1 and 2 (stage 1 redoes every collocation: use with care,
