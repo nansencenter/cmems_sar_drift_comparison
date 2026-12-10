@@ -298,22 +298,7 @@ def hot_mask(counts, hot_percentile, n_iter_open_close=2, structure=None):
     ) + 1
 
     mask_flat[order[:n_bins]] = True
-    mask = mask_flat.reshape(counts.shape)
-
-    # Clean hot region (fill small holes/rm small patches)
-    if structure is None:
-        structure = ndimage.generate_binary_structure(2, 1)
-    for _ in range(n_iter_open_close):
-        mask = ndimage.binary_opening(mask, structure=structure) # erode then dilate, to remove small hot patches
-        mask = ndimage.binary_closing(mask, structure=structure) # dilate then erode, to fill small holes in hot region
-
-    # Get biggest region
-    labels, n_labels = ndimage.label(mask, structure=structure)
-    if n_labels:
-        sizes = np.bincount(labels.ravel())
-        sizes[0] = 0  # Exclude background
-        mask = labels == sizes.argmax()
-    return mask
+    return mask_flat.reshape(counts.shape)
 
 
 # ---------------------------------------------------------------------------
