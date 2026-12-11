@@ -133,7 +133,7 @@ All stages together, from the repository root (the dates are the first and last 
 
 ```bash
 python src/eval_cmems_sar_drift.py config_files/example.toml 2024-05-01 2024-11-30 \
-    /path/to/model_results --workers 7 --timing
+    /path/to/model_results --workers 7
 ```
 
 Several model directories can be given (they are processed with the same configuration, each with its own
@@ -266,7 +266,7 @@ never open the model files.
   is skipped.
 - **No coastlines / "coastlines not drawn" warning**: cartopy cannot find or download its Natural Earth data; use the
   `.def` file (which includes the data), pre-download it on a login node, or set `plot.coastlines = false`.
-- **A run is much slower with many workers than with one**: compare wall and CPU time in the `--timing` table of stage
+- **A run is much slower with many workers than with one**: compare wall and CPU time in the timing table of stage
   1 (`cpu/wall` near 100 % means the workers are computing, well below means they are waiting) and check that the
   number of workers does not exceed the CPUs the job may use (`nproc`).
 - **Hot region contains almost all points**: see "Hot region" above.
