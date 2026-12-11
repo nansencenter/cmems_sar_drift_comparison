@@ -3,3 +3,4 @@ __pycache__
 *.toml
 *.sif
 *.bak
+my_eval_cmems_sar_drift.slurm.sh

@@ -9,8 +9,10 @@
 #SBATCH --output=logs/sar_eval_%j.out
 
 # Submit with:
-#   sbatch eval_cmems_sar_drift.sh [ARGS FOR eval_cmems_sar_drift.py]
-#   do ./eval_cmems_sar_drift.sh --help to get help
+#   sbatch eval_cmems_sar_drift.sh [arguments and options for eval_cmems_sar_drift.py]
+# Do
+#   ./eval_cmems_sar_drift.sh --help
+# to see the different arguments and options
 
 set -euo pipefail
 
