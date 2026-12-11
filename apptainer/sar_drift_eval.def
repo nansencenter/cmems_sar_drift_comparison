@@ -1,0 +1,74 @@
+Bootstrap: docker
+From: condaforge/miniforge3:latest
+
+# SAR sea-ice drift evaluation: conda environment (environment.yml) + the scripts.
+#
+# Build (from the directory that contains this file, conda.yml and the scripts; needs root or
+# --fakeroot, or build it on your own machine and copy the .sif to the cluster):
+#     apptainer build sar_drift_eval.sif sar_drift_eval.def
+#
+# Run (the wrapper script is the default; arguments are those of eval_cmems_sar_drift.py):
+#     apptainer run --bind sar_drift_eval.sif \
+#         config.toml 2024-05-01 2024-11-30 /path/to/model_results --workers 7
+#
+# Use scripts from the host instead of the copies in the image (e.g. while editing them):
+#     apptainer run --bind /path/to/cmems_sar_drift_comparison:/opt/cmems_sar_drift_comparison sar_drift_eval.sif ...
+#
+# Directories with input and output (observations, model results, config) must be visible in the
+# container: $HOME, /tmp and the current directory are bound by default, other paths need --bind.
+
+%labels
+    Description SAR sea-ice drift evaluation (collocation, monthly maps and heatmaps, error statistics)
+    Environment sar-drift-eval
+
+%files
+    conda.yml       /opt/cmems_sar_drift_comparison/apptainer/conda.yml
+    ../src          /opt/cmems_sar_drift_comparison/src
+
+%post
+    set -eu
+
+    # The conda environment
+    mamba env create -y -f /opt/cmems_sar_drift_comparison/apptainer/conda.yml
+    mamba clean -a -y
+
+    # Natural Earth data for the coastlines, downloaded now so that no internet is needed when the jobs run.
+    # (If this fails, e.g. no access to the data server during the build, the maps are drawn without coastlines.)
+    mkdir -p /opt/cartopy_data
+    /opt/conda/envs/sar-drift-eval/bin/python - <<'EOF' || echo "WARNING: Natural Earth download failed; maps will have no coastlines"
+import cartopy
+import cartopy.io.shapereader as shpreader
+cartopy.config["data_dir"] = "/opt/cartopy_data"
+for resolution in ("110m", "50m", "10m"):
+    for name in ("land", "coastline"):
+        print("Natural Earth", resolution, name, shpreader.natural_earth(resolution=resolution,
+                                                                       category="physical", name=name))
+EOF
+
+    chmod -R a+rX /opt/cmems_sar_drift_comparison /opt/cartopy_data
+
+%environment
+    export PATH=/opt/conda/envs/sar-drift-eval/bin:$PATH
+    export SAR_EVAL_DIR=/opt/cmems_sar_drift_comparison
+    export PYTHONPATH=$PYTHONPATH:$SAR_EVAL_DIR/src
+    export CARTOPY_DATA_DIR=/opt/cartopy_data
+    export MPLBACKEND=Agg
+    export MPLCONFIGDIR=/tmp/matplotlib-$(id -u)
+    export PYTHON_UNBUFFERED=1
+
+%runscript
+    exec python -u "$SAR_EVAL_DIR/src/eval_cmems_sar_drift.py" "$@"
+
+%test
+    python - <<'EOF'
+import cartopy, cmocean, matplotlib, netCDF4, numpy, pyproj
+print("numpy", numpy.__version__, "| netCDF4", netCDF4.__version__, "| pyproj", pyproj.__version__,
+      "| matplotlib", matplotlib.__version__, "| cartopy", cartopy.__version__)
+EOF
+    python /opt/cmems_sar_drift_comparison/src/eval_cmems_sar_drift.py --help > /dev/null && echo "wrapper script OK"
+
+%help
+    SAR sea-ice drift evaluation. 'apptainer run <image> --help' shows the options of the wrapper script.
+    The scripts are in /opt/cmems_sar_drift_comparison (including an example configuration and the Slurm script).
+
+    Use apptainer --bind MY_SAR_EVAL_DIR:/opt/cmems_sar_drift_comparison to use your own version of the code

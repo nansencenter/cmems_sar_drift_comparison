@@ -1,0 +1,19 @@
+name: sar-drift-eval
+channels:
+  - conda-forge
+dependencies:
+  - python >=3.11,<3.14      # tomllib (TOML parsing) is in the standard library from 3.11
+  - numpy >=1.26
+  - netcdf4 >=1.6            # reading/writing all netCDF files
+  - pyproj >=3.4             # projections (observation grid <-> model grid)
+  - matplotlib-base >=3.7    # all figures use the Agg backend; no GUI toolkit needed
+  - cartopy >=0.22           # optional: coastlines and map axes (the maps fall back to plain axes without it)
+  - cmocean                  # optional: 'balance' colormap for the bias maps (falls back to RdBu_r)
+  # Natural Earth coastline data for cartopy, so that no download is needed on nodes without internet.
+  # (large; remove this line if you set plot.coastlines = false)
+  - cartopy_offlinedata
+  # The IABP scripts additionally need:
+  - xarray
+  - pandas
+  - scipy
+  - joblib
