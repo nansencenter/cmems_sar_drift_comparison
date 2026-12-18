@@ -9,7 +9,7 @@ path = "/path/to/SAR/data"
 # time units in output netcdf files
 time_units = "days since 1900-01-01 00:00:00"
 # results go to MODEL_DATA_DIR/<subdir>/{1_collocated_drift,2_maps_heatmaps,3_time_series}
-subdir = "eval_cmems_sar_drift"
+subdir = "eval-cmems-sar-drift"
 
 [filters]
 # trajectories are used if the model sea ice concentration (sic_mod) is above the threshold
@@ -25,7 +25,7 @@ step_hours = 1.0
 # "hot" points are those whose (model speed, observed speed) bin of the monthly 2D histogram has a density
 # at or above this percentile of the non-empty bins (not of the points: the log and the heatmap title show
 # which share of the points is hot). A higher percentile gives a smaller hot region.
-enabled = true
+enabled = false
 percentile = 70
 
 [plot.heatmaps]
@@ -56,11 +56,11 @@ min_count = 50               # intervals with fewer trajectories are not drawn i
 
 [model_data]
 # projection of the model grid (use the grid mapping of the model files)
-proj4_string = "+proj=stere +a=6378273 +b=6356890 +lat_0=90 +lat_ts=60 +lon_0=-45 +x_0=0 +y_0=0 +units=m +no_defs"
+proj4_string = "+proj=stere +R=6378273 +ellps=sphere +lat_0=90 +lat_ts=60 +lon_0=-45 +x_0=0 +y_0=0 +units=m +no_defs"
 # model file name pattern (strftime, relative to MODEL_DATA_DIR); daily files e.g. "Moorings_%Yd%j.nc"
-name_mask = "nextsim_outputs/Moorings_%Ym%m.nc"
+name_mask = "cmems_%Ym%m.nc"
 # model time resolution in hours
-time_res = 3
+time_res = 1
 # name of the time variable in the model files (optional, default "time")
 time_name = "time"
 # use the centres of the intervals in the time bounds variable as the time of each level (optional, default true)
@@ -68,8 +68,8 @@ time_from_bounds = true
 
 [model_data.drift_variable_names]
 # x- and y-velocity in the model files (m/s, aligned with the model grid)
-siu = "siu"
-siv = "siv"
+siu = "sivx"
+siv = "sivy"
 
 [model_data.coordinate_names]
 longitude = "longitude"
@@ -78,11 +78,11 @@ latitude = "latitude"
 # scalar variables, taken at the mid-point of the trajectory and averaged over the model levels in the
 # trajectory period. Sea ice concentration must have output_name = "sic_mod"
 [[model_data.scalar_variable_names]]
-model_name = "sic"
+model_name = "siconc"
 output_name = "sic_mod"
 label = "Sea ice concentration"
 
 [[model_data.scalar_variable_names]]
-model_name = "sit"
+model_name = "sithick"
 output_name = "sit_mod"
 label = "Sea ice thickness"
