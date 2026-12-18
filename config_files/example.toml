@@ -15,7 +15,7 @@ subdir = "eval_cmems_sar_drift"
 # trajectories are used if the model sea ice concentration (sic_mod) is above the threshold
 # and the observed speed is below max_velocity (km/day)
 sic_threshold = 0.15
-max_velocity = 15.0
+max_velocity = 30.0
 
 [integration]
 # time step (hours) for integrating the model drift; capped at model_data.time_res
@@ -28,12 +28,15 @@ step_hours = 1.0
 enabled = true
 percentile = 70
 
+[plot.heatmaps]
+enabled = true
+max_velocity = 20
+num_bins = 50      # number of bins for the histograms for the Cartesian heatmaps
+[plot.direction_heatmaps]
+enabled = true
+num_r_bins = 50    # number of bins in ratio coordinate for the histograms for the polar heatmaps
+num_th_bins = 180  # number of bins in theta coordinate for the histograms for the polar heatmaps
 [plot]
-heatmaps = true
-num_bins_heatmaps = 50      # number of bins for the histograms for the Cartesian heatmaps
-direction_heatmaps = true
-num_r_bins_heatmaps = 50    # number of bins in ratio coordinate for the histograms for the polar heatmaps
-num_th_bins_heatmaps = 180  # number of bins in theta coordinate for the histograms for the polar heatmaps
 bias_maps = true            # gridded bias maps (all/hot/cold) and the monthly mean maps
 scalar_histograms = true    # needs hot_region.enabled
 scene_plots = false         # one figure per scene (or use --scenes); always zoomed to the data

@@ -671,9 +671,9 @@ def save_fig(fig, path):
 def make_monthly_plots(summary, cfg, plot_dir, stem, label, overwrite):
     pc = cfg["plot"]
     todo = []
-    if pc["heatmaps"]:
+    if pc["heatmaps"]["enabled"]:
         todo.append((f"heatmap_{stem}.png", lambda: plot_heatmap(summary, cfg, label)))
-    if pc["direction_heatmaps"]:
+    if pc["direction_heatmaps"]["enabled"]:
         todo.append((f"heatmap_dirn_{stem}.png", lambda: plot_polar_heatmap(summary, cfg, label)))
     if pc["bias_maps"]:
         todo.append((f"bias_maps_{stem}.png", lambda: plot_bias_maps(summary, cfg, label)))
